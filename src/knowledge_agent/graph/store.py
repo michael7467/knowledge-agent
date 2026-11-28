@@ -4,6 +4,7 @@ from neo4j import GraphDatabase
 
 from knowledge_agent.graph.model import RULES, Edge, Node
 from knowledge_agent.ingestion.catalog_files import KINDS
+from knowledge_agent.ingestion.techdocs import Document
 
 RELATIONS = {rule[1] for rule in RULES}
 
@@ -23,6 +24,12 @@ class GraphStore:
         self.driver.execute_query(
             "CREATE CONSTRAINT entity_ref IF NOT EXISTS "
             "FOR (e:Entity) REQUIRE e.ref IS UNIQUE"
+        )
+        self.driver.execute_query(
+            "CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE"
+        )
+        self.driver.execute_query(
+            "CREATE CONSTRAINT chunk_id IF NOT EXISTS FOR (c:Chunk) REQUIRE c.id IS UNIQUE"
         )
 
     def clear(self) -> None:
@@ -64,3 +71,31 @@ class GraphStore:
         nodes, _, _ = self.driver.execute_query("MATCH (n) RETURN count(n) AS c")
         rels, _, _ = self.driver.execute_query("MATCH ()-[r]->() RETURN count(r) AS c")
         return nodes[0]["c"], rels[0]["c"]
+
+    def write_documents(self, documents: list[Document]) -> None:
+        rows = [
+            {
+                "id": d.id,
+                "entity_ref": d.entity_ref,
+                "path": d.path,
+                "title": d.title,
+                "chunks": [
+                    {"id": c.id, "heading": c.heading, "text": c.text, "position": c.position}
+                    for c in d.chunks
+                ],
+            }
+            for d in documents
+        ]
+        self.driver.execute_query(
+            "UNWIND $rows AS row "
+            "MATCH (e:Entity {ref: row.entity_ref}) "
+            "MERGE (d:Document {id: row.id}) "
+            "SET d.title = row.title, d.path = row.path "
+            "MERGE (e)-[h:HAS_DOC]->(d) SET h.source = 'techdocs' "
+            "WITH d, row "
+            "UNWIND row.chunks AS chunk "
+            "MERGE (c:Chunk {id: chunk.id}) "
+            "SET c.heading = chunk.heading, c.text = chunk.text, c.position = chunk.position "
+            "MERGE (d)-[r:HAS_CHUNK]->(c) SET r.source = 'techdocs'",
+            rows=rows,
+        )
