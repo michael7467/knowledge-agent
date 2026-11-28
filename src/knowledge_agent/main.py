@@ -1,22 +1,40 @@
+import uuid
+
+import structlog
+
 from knowledge_agent.config import settings
 from knowledge_agent.graph.model import build_graph
 from knowledge_agent.graph.store import GraphStore
 from knowledge_agent.ingestion.catalog_files import load_entities
+from knowledge_agent.observability import configure_logging, step
 
 
 def main() -> None:
-    entities = load_entities(settings.catalog_path)
-    nodes, edges = build_graph(entities)
+    configure_logging(settings.log_level, settings.log_json)
+    structlog.contextvars.bind_contextvars(run_id=uuid.uuid4().hex[:8])
+    log = structlog.get_logger()
 
-    with GraphStore(
-        settings.neo4j_uri,
-        settings.neo4j_user,
-        settings.neo4j_password.get_secret_value(),
-    ) as store:
-        store.setup()
-        store.clear()
-        store.write_nodes(nodes)
-        store.write_edges(edges)
-        node_count, rel_count = store.count()
+    with step("ingest", source=str(settings.catalog_path)):
+        with step("load_catalog") as result:
+            entities = load_entities(settings.catalog_path)
+            result["entities"] = len(entities)
 
-    print(f"Wrote {node_count} nodes and {rel_count} relationships to Neo4j")
+        with step("build_graph") as result:
+            nodes, edges = build_graph(entities)
+            result.update(nodes=len(nodes), edges=len(edges))
+
+        missing = sorted({e.target for e in edges} - {n.ref for n in nodes})
+        if missing:
+            log.warning("graph.missing_entities", refs=missing)
+
+        with GraphStore(
+            settings.neo4j_uri,
+            settings.neo4j_user,
+            settings.neo4j_password.get_secret_value(),
+        ) as store:
+            with step("write_neo4j") as result:
+                store.setup()
+                store.clear()
+                store.write_nodes(nodes)
+                store.write_edges(edges)
+                result["nodes"], result["relationships"] = store.count()
