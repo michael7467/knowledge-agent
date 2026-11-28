@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fastembed>=0.9.1",
     "neo4j>=6.4.1",
     "pydantic-settings>=2.16.3",
     "pyyaml>=6.0.4",
@@ -16,6 +17,8 @@ dependencies = [
 
 [project.scripts]
 knowledge-agent = "knowledge_agent.main:main"
+ka-ingest = "knowledge_agent.main:ingest"
+ka-search = "knowledge_agent.main:search"
 
 [build-system]
 requires = ["uv_build>=0.10.8,<0.11.0"]

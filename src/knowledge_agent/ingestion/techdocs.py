@@ -63,3 +63,11 @@ def load_techdocs(root: Path) -> list[Document]:
             )
         )
     return documents
+
+@dataclass
+class Chunk:
+    id: str
+    heading: str
+    text: str
+    position: int
+    embedding: list[float] | None = None

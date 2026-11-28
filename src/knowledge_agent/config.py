@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     neo4j_user: str = "neo4j"
     neo4j_password: SecretStr = SecretStr("change-me")
     techdocs_path: Path = Path("data/techdocs")
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_dimensions: int = 384
+    model_cache: Path = Path("data/models")
 
 
 settings = Settings()

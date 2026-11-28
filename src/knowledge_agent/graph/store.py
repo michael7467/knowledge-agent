@@ -19,17 +19,22 @@ class GraphStore:
     def __exit__(self, *exc):
         self.driver.close()
 
-    def setup(self) -> None:
+    def setup(self, dimensions: int) -> None:
         self.driver.verify_connectivity()
         self.driver.execute_query(
-            "CREATE CONSTRAINT entity_ref IF NOT EXISTS "
-            "FOR (e:Entity) REQUIRE e.ref IS UNIQUE"
+            "CREATE CONSTRAINT entity_ref IF NOT EXISTS FOR (e:Entity) REQUIRE e.ref IS UNIQUE"
         )
         self.driver.execute_query(
             "CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE"
         )
         self.driver.execute_query(
             "CREATE CONSTRAINT chunk_id IF NOT EXISTS FOR (c:Chunk) REQUIRE c.id IS UNIQUE"
+        )
+        self.driver.execute_query(
+            "CREATE VECTOR INDEX chunk_embedding IF NOT EXISTS "
+            "FOR (c:Chunk) ON c.embedding "
+            f"OPTIONS {{indexConfig: {{`vector.dimensions`: {int(dimensions)}, "
+            "`vector.similarity_function`: 'cosine'}}"
         )
 
     def clear(self) -> None:
@@ -80,7 +85,7 @@ class GraphStore:
                 "path": d.path,
                 "title": d.title,
                 "chunks": [
-                    {"id": c.id, "heading": c.heading, "text": c.text, "position": c.position}
+                    {"id": c.id, "heading": c.heading, "text": c.text, "position": c.position,"embedding": c.embedding}
                     for c in d.chunks
                 ],
             }
@@ -95,7 +100,21 @@ class GraphStore:
             "WITH d, row "
             "UNWIND row.chunks AS chunk "
             "MERGE (c:Chunk {id: chunk.id}) "
-            "SET c.heading = chunk.heading, c.text = chunk.text, c.position = chunk.position "
+            "SET c.heading = chunk.heading, c.text = chunk.text, "
+            "c.position = chunk.position, c.embedding = chunk.embedding "
             "MERGE (d)-[r:HAS_CHUNK]->(c) SET r.source = 'techdocs'",
             rows=rows,
         )
+
+    def search_chunks(self, vector: list[float], k: int = 3) -> list[dict]:
+        records, _, _ = self.driver.execute_query(
+            "CALL db.index.vector.queryNodes('chunk_embedding', $k, $vector) "
+            "YIELD node, score "
+            "MATCH (e:Entity)-[:HAS_DOC]->(d:Document)-[:HAS_CHUNK]->(node) "
+            "RETURN e.ref AS entity, d.title AS document, node.heading AS heading, "
+            "node.text AS text, node.id AS id, score "
+            "ORDER BY score DESC",
+            k=k,
+            vector=vector,
+        )
+        return [record.data() for record in records]
