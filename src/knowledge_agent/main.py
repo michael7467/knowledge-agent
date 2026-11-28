@@ -1,24 +1,22 @@
-from collections import Counter
-from pathlib import Path
-
+from knowledge_agent.config import settings
 from knowledge_agent.graph.model import build_graph
+from knowledge_agent.graph.store import GraphStore
 from knowledge_agent.ingestion.catalog_files import load_entities
 
 
 def main() -> None:
-    entities = load_entities(Path("data/catalog"))
+    entities = load_entities(settings.catalog_path)
     nodes, edges = build_graph(entities)
 
-    print(f"Nodes: {len(nodes)}")
-    print(f"Edges: {len(edges)}")
-    for relation, count in Counter(e.type for e in edges).most_common():
-        print(f"  {relation}: {count}")
+    with GraphStore(
+        settings.neo4j_uri,
+        settings.neo4j_user,
+        settings.neo4j_password.get_secret_value(),
+    ) as store:
+        store.setup()
+        store.clear()
+        store.write_nodes(nodes)
+        store.write_edges(edges)
+        node_count, rel_count = store.count()
 
-    known = {n.ref for n in nodes}
-    missing = sorted({e.target for e in edges if e.target not in known})
-    print(f"Missing entities: {missing}")
-
-    print()
-    for edge in edges:
-        if "artist-lookup" in edge.source or "artist-lookup" in edge.target:
-            print(f"  {edge.source} -[{edge.type}]-> {edge.target}")
+    print(f"Wrote {node_count} nodes and {rel_count} relationships to Neo4j")
