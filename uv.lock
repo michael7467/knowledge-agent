@@ -330,6 +330,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastembed" },
+    { name = "httpx" },
     { name = "neo4j" },
     { name = "pydantic-settings" },
     { name = "pyyaml" },
@@ -339,6 +340,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastembed", specifier = ">=0.9.1" },
+    { name = "httpx", specifier = ">=0.29.0" },
     { name = "neo4j", specifier = ">=6.4.1" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "pyyaml", specifier = ">=6.0.4" },

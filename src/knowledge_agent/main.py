@@ -6,7 +6,7 @@ import structlog
 from knowledge_agent.config import settings
 from knowledge_agent.graph.model import build_graph
 from knowledge_agent.graph.store import GraphStore
-from knowledge_agent.ingestion.catalog_files import load_entities
+from knowledge_agent.ingestion.catalog import catalog_source
 from knowledge_agent.ingestion.techdocs import load_techdocs
 from knowledge_agent.observability import configure_logging, step
 from knowledge_agent.retrieval.embeddings import Embedder
@@ -30,9 +30,9 @@ def ingest() -> None:
     log = _start()
     embedder = Embedder(settings.embedding_model, settings.model_cache)
 
-    with step("ingest", source=str(settings.catalog_path)):
-        with step("load_catalog") as result:
-            entities = load_entities(settings.catalog_path)
+    with step("ingest", source=str(settings.catalog_source)):
+        with step("load_catalog", source=settings.catalog_source) as result:
+            entities = catalog_source(settings).entities()
             result["entities"] = len(entities)
 
         with step("build_graph") as result:

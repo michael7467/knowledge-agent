@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from typing import Literal
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -17,6 +18,10 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dimensions: int = 384
     model_cache: Path = Path("data/models")
+    catalog_source: Literal["file", "api"] = "file"
+    backstage_url: str = "http://localhost:7007"
+    backstage_token: SecretStr = SecretStr("")
+    
 
 
 settings = Settings()
