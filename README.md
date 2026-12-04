@@ -177,3 +177,37 @@ The internship runs from 25 November 2026 to 29 January 2027, at about 20 hours 
 | [date] | Start with the IotCore domain | Suggested by the team as the pilot domain | Chiara Caravello |
 | [date] | Build a local-first prototype; decide deployment later with the team | Faster to build and test during the internship | [name] |
 | [date] | Use Backstage as the only source for the first version; Microsoft Loop later | Keep scope small and data structured | [name] |
+
+
+## Summary
+
+Adds an RFC that proposes a proof-of-concept AI agent for technical knowledge support. The agent answers technical questions using the Backstage catalog and TechDocs, starting with the IotCore domain, and exposes its tools through an MCP server so they can also be used from coding assistants.
+
+This is the design proposal for my internship project, to be reviewed before implementation.
+
+## Issue scope
+
+Documentation only: adds `docs/rfc-ai-knowledge-agent.md` and its architecture diagram.
+
+### Acceptance criteria
+
+- [ ] Reviewers agree on the scope (IotCore domain) and the proposed architecture
+- [ ] The questions in section 9 of the RFC are answered or tracked
+- [ ] The RFC is merged as the reference for the implementation
+
+## Affected service
+
+None. No code or configuration changes.
+
+## How to test
+
+Not applicable. Review the RFC in the "Files changed" tab; the diagram should render in the Markdown preview.
+
+## Checklist
+
+- [x] Documentation added
+- [ ] Tests added (not applicable)
+
+## Review notes
+
+I would appreciate feedback especially on section 9 (questions for reviewers), and on how this proposal should relate to the existing rag-sync and LightRAG work in this repository.
