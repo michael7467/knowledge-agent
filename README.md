@@ -1,15 +1,5 @@
 # RFC: Development of an AI Agent for Technical Knowledge Support in a Cloud Platform Environment
 
-| Field | Value |
-|---|---|
-| **Author** | Michael Mogos Birhanu |
-| **Reviewers** | Chiara Caravello, Platform team |
-| **Status** | Draft – Request for Comments |
-| **Created** | 25 November 2026 |
-| **Last updated** | 4 December 2026 |
-| **Feedback deadline** | To be agreed |
-| **Decision** | Pending |
-
 ## 1. Summary
 
 This RFC proposes a proof-of-concept AI agent that answers technical questions for platform engineers and users, using the knowledge stored in Backstage.
