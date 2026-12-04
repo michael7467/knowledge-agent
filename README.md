@@ -48,7 +48,58 @@ The Q&A page is used as a basis for test questions. Microsoft Loop pages may be 
 
 ### 3.2 Architecture
 
-![Architecture of the knowledge agent](rfc-ai-knowledge-agent-architecture.png)
+```mermaid
+flowchart TB
+    subgraph SRC["Sources"]
+        CAT["Backstage catalog<br/>(Catalog API, read-only token)"]
+        DOCS["TechDocs<br/>(Markdown pages)"]
+    end
+
+    subgraph ING["Ingestion (offline)"]
+        MAP["Ontology mapping<br/>typed nodes and relations,<br/>data-quality checks"]
+        CHUNK["Chunking and embedding<br/>by section, linked to entity"]
+        LR["LightRAG enrichment<br/>ontology-constrained extraction,<br/>entity resolution"]
+    end
+
+    subgraph NEO["Neo4j (one database)"]
+        KG[("Knowledge graph<br/>source: catalog | techdocs")]
+        VEC[("Vector index<br/>semantic search")]
+        FTS[("Full-text index<br/>BM25 keyword search")]
+    end
+
+    subgraph MCP["MCP server (tools)"]
+        GQ["query_graph, get_entity<br/>predefined Cypher templates"]
+        SD["search_docs<br/>vector + BM25, RRF fusion,<br/>project boost, reranker"]
+        PC["get_project_context<br/>current repo to catalog entity"]
+    end
+
+    LOCAL["Local repository<br/>catalog-info.yaml"]
+    AGENT["Project agent (LangGraph)<br/>router, tools, answer"]
+    ASSIST["Developers' coding assistants"]
+    ANS["Answer with citations<br/>or 'I don't know'"]
+    OBS["Observability<br/>Langfuse, structlog"]
+
+    CAT --> MAP
+    DOCS --> CHUNK
+    DOCS --> LR
+    MAP -->|exact relations| KG
+    LR -->|extra relations| KG
+    CHUNK --> VEC
+    CHUNK --> FTS
+    CHUNK -.->|HAS_DOC / HAS_CHUNK| KG
+
+    KG --> GQ
+    VEC --> SD
+    FTS --> SD
+    KG -.-> SD
+    LOCAL --> PC
+
+    MCP <-->|MCP| AGENT
+    MCP <-->|MCP| ASSIST
+    AGENT --> ANS
+    ASSIST --> ANS
+    OBS -.- AGENT
+```
 
 The system has two pipelines. **Ingestion** runs offline, when the data changes, and builds the knowledge base. **Querying** runs online for every question and uses what was stored.
 
@@ -177,37 +228,3 @@ The internship runs from 25 November 2026 to 29 January 2027, at about 20 hours 
 | [date] | Start with the IotCore domain | Suggested by the team as the pilot domain | Chiara Caravello |
 | [date] | Build a local-first prototype; decide deployment later with the team | Faster to build and test during the internship | [name] |
 | [date] | Use Backstage as the only source for the first version; Microsoft Loop later | Keep scope small and data structured | [name] |
-
-
-## Summary
-
-Adds an RFC that proposes a proof-of-concept AI agent for technical knowledge support. The agent answers technical questions using the Backstage catalog and TechDocs, starting with the IotCore domain, and exposes its tools through an MCP server so they can also be used from coding assistants.
-
-This is the design proposal for my internship project, to be reviewed before implementation.
-
-## Issue scope
-
-Documentation only: adds `docs/rfc-ai-knowledge-agent.md` and its architecture diagram.
-
-### Acceptance criteria
-
-- [ ] Reviewers agree on the scope (IotCore domain) and the proposed architecture
-- [ ] The questions in section 9 of the RFC are answered or tracked
-- [ ] The RFC is merged as the reference for the implementation
-
-## Affected service
-
-None. No code or configuration changes.
-
-## How to test
-
-Not applicable. Review the RFC in the "Files changed" tab; the diagram should render in the Markdown preview.
-
-## Checklist
-
-- [x] Documentation added
-- [ ] Tests added (not applicable)
-
-## Review notes
-
-I would appreciate feedback especially on section 9 (questions for reviewers), and on how this proposal should relate to the existing rag-sync and LightRAG work in this repository.
