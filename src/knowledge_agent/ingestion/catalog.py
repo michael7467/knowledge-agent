@@ -104,27 +104,39 @@ if __name__ == "__main__":
 
 
 
-
-"""Draw the catalog graph (nodes + edges) as an interactive HTML page."""
+"""Mirror the nodes/edges tables into an Apache AGE graph called 'catalog'."""
+import json
 import psycopg
-from pyvis.network import Network
 
 from knowledge_agent.config import settings
 
-COLORS = {"Domain": "#8e44ad", "System": "#e74c3c", "Component": "#3498db",
-          "API": "#27ae60", "Group": "#f39c12"}
+GRAPH = "catalog"
 
-net = Network(height="800px", width="100%", directed=True,
-              bgcolor="#1e1e1e", font_color="white", cdn_resources="in_line")
 
-with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
-    cur.execute("SELECT entity_ref, kind, COALESCE(title, name) FROM nodes")
-    for ref, kind, label in cur.fetchall():
-        net.add_node(ref, label=label, title=f"{kind}\n{ref}",
-                     color=COLORS.get(kind, "#95a5a6"))
-    cur.execute("SELECT source_ref, relation, target_ref FROM edges")
+def cypher(cur, query: str) -> None:
+    cur.execute(f"SELECT * FROM cypher('{GRAPH}', $$ {query} $$) AS (v agtype);")
+
+
+def q(value) -> str:
+    """Quote a value safely for Cypher."""
+    return json.dumps("" if value is None else str(value))
+
+
+with psycopg.connect(settings.database_url, autocommit=True) as conn, conn.cursor() as cur:
+    cur.execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
+    cur.execute("SELECT count(*) FROM ag_catalog.ag_graph WHERE name = %s", (GRAPH,))
+    if cur.fetchone()[0]:
+        cur.execute(f"SELECT drop_graph('{GRAPH}', true);")    # rebuild from scratch
+    cur.execute(f"SELECT create_graph('{GRAPH}');")
+
+    cur.execute("SELECT entity_ref, kind, name, title, description FROM public.nodes")
+    for ref, kind, name, title, desc in cur.fetchall():
+        cypher(cur, f"CREATE (:{kind} {{ref: {q(ref)}, name: {q(name)}, "
+                    f"title: {q(title or name)}, description: {q(desc)}}})")
+
+    cur.execute("SELECT source_ref, relation, target_ref FROM public.edges")
     for src, rel, dst in cur.fetchall():
-        net.add_edge(src, dst, label=rel, arrows="to")
+        cypher(cur, f"MATCH (a {{ref: {q(src)}}}), (b {{ref: {q(dst)}}}) "
+                    f"CREATE (a)-[:{rel}]->(b)")
 
-net.save_graph("data/processed/graph.html")
-print("Open data/processed/graph.html in your browser")
+print("AGE graph 'catalog' rebuilt from nodes/edges.")
