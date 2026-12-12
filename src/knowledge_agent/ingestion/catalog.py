@@ -106,98 +106,103 @@ if __name__ == "__main__":
 
 from __future__ import annotations
 
-import re
+import argparse
+from dataclasses import dataclass
 
+import httpx
 import psycopg
 
 from knowledge_agent.config import settings
+from knowledge_agent.ingestion.embed_chunks import embed, to_pgvector
 
-GRAPH = "catalog"
-
-
-def q(value) -> str:
-    if isinstance(value, (int, float)):
-        return str(value)
-    s = str(value).replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ").replace("$$", "$ $")
-    return f"'{s}'"
+CANDIDATES = 40
+RRF_K = 60
 
 
-def props(d: dict) -> str:
-    return "{" + ", ".join(f"{k}: {q(v)}" for k, v in d.items() if v not in (None, "")) + "}"
+@dataclass
+class Hit:
+    chunk_id: int
+    path: str
+    section: str
+    text: str
+    score: float
+    vector_rank: int | None
+    keyword_rank: int | None
 
 
-def label(text: str) -> str:
-    return re.sub(r"\W", "_", text)
+VECTOR_SQL = """
+    SELECT c.id
+    FROM chunks c
+    WHERE c.embedding IS NOT NULL
+      AND (%(entity)s::text IS NULL OR EXISTS (
+            SELECT 1 FROM chunk_entities ce WHERE ce.chunk_id = c.id AND ce.entity_ref = %(entity)s))
+    ORDER BY c.embedding <=> %(vec)s::vector
+    LIMIT %(limit)s
+"""
+
+KEYWORD_SQL = """
+    SELECT c.id
+    FROM chunks c, websearch_to_tsquery('english', %(query)s) q
+    WHERE to_tsvector('english', c.text) @@ q
+      AND (%(entity)s::text IS NULL OR EXISTS (
+            SELECT 1 FROM chunk_entities ce WHERE ce.chunk_id = c.id AND ce.entity_ref = %(entity)s))
+    ORDER BY ts_rank_cd(to_tsvector('english', c.text), q) DESC
+    LIMIT %(limit)s
+"""
+
+DETAILS_SQL = """
+    SELECT c.id, d.path, c.section, c.text
+    FROM chunks c JOIN documents d ON d.id = c.document_id
+    WHERE c.id = ANY(%s)
+"""
 
 
-def cypher(cur, query: str) -> None:
-    cur.execute(f"SELECT * FROM cypher('{GRAPH}', $$ {query} $$) AS (a agtype)")
+def embed_query(text: str) -> list[float]:
+    key = settings.llm_api_key.get_secret_value()
+    headers = {"Authorization": f"Bearer {key}"} if settings.llm_auth_header == "Authorization" \
+        else {settings.llm_auth_header: key}
+    with httpx.Client(base_url=settings.llm_base_url, headers=headers, timeout=30) as client:
+        return embed(client, [text])[0]
 
 
-def reset_graph(cur) -> None:
-    cur.execute("LOAD 'age'")
-    cur.execute('SET search_path = ag_catalog, "$user", public')
-    cur.execute("SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s", (GRAPH,))
-    if cur.fetchone():
-        cur.execute("SELECT drop_graph(%s, true)", (GRAPH,))
-    cur.execute("SELECT create_graph(%s)", (GRAPH,))
+def search(query: str, k: int = 5, entity: str | None = None) -> list[Hit]:
+    vec = to_pgvector(embed_query(query))
+    params = {"query": query, "vec": vec, "entity": entity, "limit": CANDIDATES}
 
+    with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
+        cur.execute(VECTOR_SQL, params)
+        vector_ids = [r[0] for r in cur.fetchall()]
+        cur.execute(KEYWORD_SQL, params)
+        keyword_ids = [r[0] for r in cur.fetchall()]
 
-def add_entities(cur) -> int:
-    cur.execute("""
-        SELECT entity_ref, kind, name, title, description, owner,
-               metadata->>'type', metadata->>'lifecycle'
-        FROM public.nodes
-    """)
-    rows = cur.fetchall()
-    for ref, kind, name, title, description, owner, type_, lifecycle in rows:
-        p = props({
-            "entity_ref": ref, "name": name, "title": title, "description": description,
-            "owner": owner, "type": type_, "lifecycle": lifecycle,
-        })
-        cypher(cur, f"CREATE (:{label(kind)} {p})")
-    return len(rows)
+        v_rank = {cid: i + 1 for i, cid in enumerate(vector_ids)}
+        k_rank = {cid: i + 1 for i, cid in enumerate(keyword_ids)}
+        scores = {
+            cid: sum(1 / (RRF_K + r[cid]) for r in (v_rank, k_rank) if cid in r)
+            for cid in set(v_rank) | set(k_rank)
+        }
+        top = sorted(scores, key=scores.get, reverse=True)[:k]
 
+        cur.execute(DETAILS_SQL, (top,))
+        details = {r[0]: r[1:] for r in cur.fetchall()}
 
-def add_edges(cur) -> int:
-    cur.execute("SELECT source_ref, relation, target_ref, origin, confidence FROM public.edges")
-    rows = cur.fetchall()
-    for source, relation, target, origin, confidence in rows:
-        p = props({"origin": origin, "confidence": float(confidence) if confidence is not None else None})
-        cypher(cur, f"MATCH (a {{entity_ref: {q(source)}}}), (b {{entity_ref: {q(target)}}}) "
-                    f"CREATE (a)-[:{label(relation)} {p}]->(b)")
-    return len(rows)
-
-
-def add_documents(cur) -> tuple[int, int]:
-    cur.execute("""
-        SELECT d.id, d.path, d.title, count(DISTINCT c.id), array_agg(DISTINCT ce.entity_ref)
-        FROM public.documents d
-        JOIN public.chunks c ON c.document_id = d.id
-        JOIN public.chunk_entities ce ON ce.chunk_id = c.id
-        GROUP BY d.id, d.path, d.title
-    """)
-    docs = cur.fetchall()
-    links = 0
-    for doc_id, path, title, n_chunks, refs in docs:
-        p = props({"doc_id": doc_id, "name": path, "title": title or path, "chunks": n_chunks})
-        cypher(cur, f"CREATE (:Document {p})")
-        for ref in refs:
-            cypher(cur, f"MATCH (d:Document {{doc_id: {doc_id}}}), (e {{entity_ref: {q(ref)}}}) "
-                        f"CREATE (d)-[:DOCUMENTS]->(e)")
-            links += 1
-    return len(docs), links
+    return [
+        Hit(cid, *details[cid], score=scores[cid], vector_rank=v_rank.get(cid), keyword_rank=k_rank.get(cid))
+        for cid in top
+    ]
 
 
 def main() -> None:
-    with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
-        reset_graph(cur)
-        n_nodes = add_entities(cur)
-        n_edges = add_edges(cur)
-        n_docs, n_links = add_documents(cur)
-        conn.commit()
-    print(f"AGE graph '{GRAPH}' rebuilt: {n_nodes} entities, {n_edges} edges, "
-          f"{n_docs} documents, {n_links} DOCUMENTS links")
+    parser = argparse.ArgumentParser(description="Hybrid search over the docs")
+    parser.add_argument("query")
+    parser.add_argument("-k", type=int, default=5)
+    parser.add_argument("--entity", help="e.g. component:default/rag-sync")
+    args = parser.parse_args()
+
+    for i, h in enumerate(search(args.query, args.k, args.entity), 1):
+        print(f"\n#{i}  score={h.score:.4f}  vector={h.vector_rank}  keyword={h.keyword_rank}")
+        print(f"    {h.path}  [{h.section}]")
+        print("    " + h.text[:300].replace("\n", " "))
 
 
 if __name__ == "__main__":
