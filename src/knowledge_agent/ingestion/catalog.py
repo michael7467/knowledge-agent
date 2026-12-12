@@ -105,25 +105,26 @@ if __name__ == "__main__":
 
 
 
-backstage:
-  system: system:default/entity-system
+"""Draw the catalog graph (nodes + edges) as an interactive HTML page."""
+import psycopg
+from pyvis.network import Network
 
-docs:
-  repo: data/raw/repos/entity-system
-  branch: develop
-  mkdocs: mkdocs.yml
-  default_entity: system:default/entity-system
-  sections:
-    core/:                           [component:default/entity-system-core]
-    match/:                          [component:default/entity-system-match]
-    gdm-ingestor/:                   [component:default/gdm-ingestor, component:default/gdm-ingestor-v1]
-    gdm-data-ingestor/:              [component:default/gdm-data-ingestor, component:default/gdm-data-ingestor-v1]
-    rag-sync/:                       [component:default/rag-sync]
-    rfcs/ingestion-v1/:              [component:default/gdm-ingestor-v1, component:default/gdm-data-ingestor-v1]
-    runbooks/rag-sync-alerts/:       [component:default/rag-sync]
-    runbooks/match-alerts/:          [component:default/entity-system-match]
-    runbooks/ingestion-alerts/:      [component:default/gdm-ingestor, component:default/gdm-data-ingestor]
-    runbooks/pod-health-alerts/core.md:              [component:default/entity-system-core]
-    runbooks/pod-health-alerts/match.md:             [component:default/entity-system-match]
-    runbooks/pod-health-alerts/gdm-ingestor.md:      [component:default/gdm-ingestor]
-    runbooks/pod-health-alerts/gdm-data-ingestor.md: [component:default/gdm-data-ingestor]
+from knowledge_agent.config import settings
+
+COLORS = {"Domain": "#8e44ad", "System": "#e74c3c", "Component": "#3498db",
+          "API": "#27ae60", "Group": "#f39c12"}
+
+net = Network(height="800px", width="100%", directed=True,
+              bgcolor="#1e1e1e", font_color="white", cdn_resources="in_line")
+
+with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
+    cur.execute("SELECT entity_ref, kind, COALESCE(title, name) FROM nodes")
+    for ref, kind, label in cur.fetchall():
+        net.add_node(ref, label=label, title=f"{kind}\n{ref}",
+                     color=COLORS.get(kind, "#95a5a6"))
+    cur.execute("SELECT source_ref, relation, target_ref FROM edges")
+    for src, rel, dst in cur.fetchall():
+        net.add_edge(src, dst, label=rel, arrows="to")
+
+net.save_graph("data/processed/graph.html")
+print("Open data/processed/graph.html in your browser")
