@@ -104,39 +104,164 @@ if __name__ == "__main__":
 
 
 
-"""Mirror the nodes/edges tables into an Apache AGE graph called 'catalog'."""
-import json
+from __future__ import annotations
+
+import hashlib
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
 import psycopg
 
 from knowledge_agent.config import settings
 
-GRAPH = "catalog"
+MAX_CHARS = 3000
+OVERLAP_CHARS = 300
+HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 
 
-def cypher(cur, query: str) -> None:
-    cur.execute(f"SELECT * FROM cypher('{GRAPH}', $$ {query} $$) AS (v agtype);")
+@dataclass
+class Chunk:
+    section: str
+    text: str
 
 
-def q(value) -> str:
-    """Quote a value safely for Cypher."""
-    return json.dumps("" if value is None else str(value))
+def entities_for(rel_path: str, sections: dict[str, list[str]], default: str) -> list[str]:
+    if rel_path in sections:
+        return sections[rel_path]
+    matches = [k for k in sections if k.endswith("/") and rel_path.startswith(k)]
+    if matches:
+        return sections[max(matches, key=len)]
+    return [default]
 
 
-with psycopg.connect(settings.database_url, autocommit=True) as conn, conn.cursor() as cur:
-    cur.execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
-    cur.execute("SELECT count(*) FROM ag_catalog.ag_graph WHERE name = %s", (GRAPH,))
-    if cur.fetchone()[0]:
-        cur.execute(f"SELECT drop_graph('{GRAPH}', true);")    # rebuild from scratch
-    cur.execute(f"SELECT create_graph('{GRAPH}');")
+def split_sections(markdown: str) -> tuple[str, list[tuple[str, str]]]:
+    title = ""
+    path: list[str] = []
+    sections: list[tuple[str, str]] = []
+    buf: list[str] = []
+    in_code = False
 
-    cur.execute("SELECT entity_ref, kind, name, title, description FROM public.nodes")
-    for ref, kind, name, title, desc in cur.fetchall():
-        cypher(cur, f"CREATE (:{kind} {{ref: {q(ref)}, name: {q(name)}, "
-                    f"title: {q(title or name)}, description: {q(desc)}}})")
+    def flush():
+        body = "\n".join(buf).strip()
+        if body:
+            sections.append((" > ".join(p for p in path if p) or title or "Intro", body))
+        buf.clear()
 
-    cur.execute("SELECT source_ref, relation, target_ref FROM public.edges")
-    for src, rel, dst in cur.fetchall():
-        cypher(cur, f"MATCH (a {{ref: {q(src)}}}), (b {{ref: {q(dst)}}}) "
-                    f"CREATE (a)-[:{rel}]->(b)")
+    for line in markdown.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        m = None if in_code else HEADING.match(line)
+        if not m:
+            buf.append(line)
+            continue
+        level, text = len(m.group(1)), m.group(2)
+        if level == 1:
+            flush()
+            title = title or text
+            path = []
+        else:
+            flush()
+            path = (path + [""])[:level - 2] + [text]
+        buf.append(line)
+    flush()
+    return title, sections
 
-print("AGE graph 'catalog' rebuilt from nodes/edges.")
+
+def cut_long(body: str) -> list[str]:
+    if len(body) <= MAX_CHARS:
+        return [body]
+    pieces, current = [], ""
+    for para in body.split("\n\n"):
+        if current and len(current) + len(para) + 2 > MAX_CHARS:
+            pieces.append(current.strip())
+            current = current[-OVERLAP_CHARS:]
+        current += para + "\n\n"
+        while len(current) > MAX_CHARS:
+            pieces.append(current[:MAX_CHARS].strip())
+            current = current[MAX_CHARS - OVERLAP_CHARS:]
+    if current.strip():
+        pieces.append(current.strip())
+    return pieces
+
+
+def chunk_file(markdown: str, fallback_title: str) -> tuple[str, list[Chunk]]:
+    title, sections = split_sections(markdown)
+    title = title or fallback_title
+    chunks = []
+    for section, body in sections:
+        for piece in cut_long(body):
+
+            chunks.append(Chunk(section, f"{title} | {section}\n\n{piece}"))
+    return title, chunks
+
+
+def load(force: bool = False) -> None:
+    cfg = settings.load_sources()["docs"]
+    docs_dir = Path(cfg["repo"]) / "docs"
+    sections = cfg.get("sections", {})
+    default = cfg["default_entity"]
+
+    files = sorted(docs_dir.rglob("*.md"))
+    if not files:
+        sys.exit(f"No .md files under {docs_dir}")
+
+    n_docs = n_skipped = n_chunks = 0
+    with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT entity_ref FROM nodes")
+        known = {r[0] for r in cur.fetchall()}
+        unknown: set[str] = set()
+
+        for f in files:
+            rel = f.relative_to(docs_dir).as_posix()
+            text = f.read_text(encoding="utf-8")
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            refs = entities_for(rel, sections, default)
+            unknown |= set(refs) - known
+
+            cur.execute("SELECT id, content_hash FROM documents WHERE path = %s", (f"docs/{rel}",))
+            row = cur.fetchone()
+            if row and row[1] == digest and not force:
+                n_skipped += 1
+                continue
+
+            title, chunks = chunk_file(text, f.stem.replace("-", " "))
+            cur.execute(
+                """INSERT INTO documents (entity_ref, path, title, content_hash)
+                   VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (path) DO UPDATE
+                     SET entity_ref = EXCLUDED.entity_ref, title = EXCLUDED.title,
+                         content_hash = EXCLUDED.content_hash
+                   RETURNING id""",
+                (refs[0], f"docs/{rel}", title, digest),
+            )
+            doc_id = cur.fetchone()[0]
+            cur.execute("DELETE FROM chunks WHERE document_id = %s", (doc_id,))
+
+            for i, c in enumerate(chunks):
+                cur.execute(
+                    """INSERT INTO chunks (document_id, entity_ref, section, chunk_index, text)
+                       VALUES (%s, %s, %s, %s, %s) RETURNING id""",
+                    (doc_id, refs[0], c.section, i, c.text),
+                )
+                chunk_id = cur.fetchone()[0]
+                cur.executemany(
+                    "INSERT INTO chunk_entities (chunk_id, entity_ref) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    [(chunk_id, r) for r in refs],
+                )
+            n_docs += 1
+            n_chunks += len(chunks)
+            print(f"  {rel}: {len(chunks)} chunks -> {', '.join(refs)}")
+
+        conn.commit()
+
+    print(f"\nLoaded {n_docs} files, {n_chunks} chunks. Skipped {n_skipped} unchanged.")
+    if unknown:
+        print("WARNING: these refs are not in nodes (check names in Backstage / sources.yaml):")
+        for r in sorted(unknown):
+            print("   ", r)
+
+
+if __name__ == "__main__":
+    load(force="--force" in sys.argv)
