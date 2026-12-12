@@ -106,74 +106,99 @@ if __name__ == "__main__":
 
 from __future__ import annotations
 
-import sys
-import time
+import re
 
-import httpx
 import psycopg
 
 from knowledge_agent.config import settings
 
-BATCH = 64
-RETRIES = 5
+GRAPH = "catalog"
 
 
-def embed(client: httpx.Client, texts: list[str]) -> list[list[float]]:
-    payload = {
-        "model": settings.embedding_model,
-        "input": texts,
-        "dimensions": settings.embedding_dimensions,
-    }
-    for attempt in range(RETRIES):
-        r = client.post("/embeddings", json=payload)
-        if r.status_code in (429, 500, 502, 503, 504):
-            time.sleep(2 ** attempt)
-            continue
-        r.raise_for_status()
-        data = sorted(r.json()["data"], key=lambda d: d["index"])
-        vectors = [d["embedding"] for d in data]
-        if vectors and len(vectors[0]) != settings.embedding_dimensions:
-            sys.exit(f"Got {len(vectors[0])} dimensions, expected {settings.embedding_dimensions}. "
-                     "The gateway may ignore 'dimensions'.")
-        return vectors
-    r.raise_for_status()
-    return []
+def q(value) -> str:
+    if isinstance(value, (int, float)):
+        return str(value)
+    s = str(value).replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ").replace("$$", "$ $")
+    return f"'{s}'"
 
 
-def to_pgvector(v: list[float]) -> str:
-    return "[" + ",".join(f"{x:.7f}" for x in v) + "]"
+def props(d: dict) -> str:
+    return "{" + ", ".join(f"{k}: {q(v)}" for k, v in d.items() if v not in (None, "")) + "}"
 
 
-def run(force: bool = False) -> None:
-    key = settings.llm_api_key.get_secret_value()
-    headers = {"Authorization": f"Bearer {key}"} if settings.llm_auth_header == "Authorization" \
-        else {settings.llm_auth_header: key}
+def label(text: str) -> str:
+    return re.sub(r"\W", "_", text)
 
-    with psycopg.connect(settings.database_url) as conn, \
-         httpx.Client(base_url=settings.llm_base_url, headers=headers, timeout=60) as client:
-        with conn.cursor() as cur:
-            if force:
-                cur.execute("UPDATE chunks SET embedding = NULL")
-            cur.execute("SELECT id, text FROM chunks WHERE embedding IS NULL ORDER BY id")
-            rows = cur.fetchall()
 
-        print(f"{len(rows)} chunks to embed with {settings.embedding_model} "
-              f"({settings.embedding_dimensions} dims)")
-        done = 0
-        for i in range(0, len(rows), BATCH):
-            batch = rows[i:i + BATCH]
-            vectors = embed(client, [text for _, text in batch])
-            with conn.cursor() as cur:
-                cur.executemany(
-                    "UPDATE chunks SET embedding = %s::vector WHERE id = %s",
-                    [(to_pgvector(v), cid) for (cid, _), v in zip(batch, vectors)],
-                )
-            conn.commit()
-            done += len(batch)
-            print(f"  {done}/{len(rows)}")
+def cypher(cur, query: str) -> None:
+    cur.execute(f"SELECT * FROM cypher('{GRAPH}', $$ {query} $$) AS (a agtype)")
 
-    print("Done.")
+
+def reset_graph(cur) -> None:
+    cur.execute("LOAD 'age'")
+    cur.execute('SET search_path = ag_catalog, "$user", public')
+    cur.execute("SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s", (GRAPH,))
+    if cur.fetchone():
+        cur.execute("SELECT drop_graph(%s, true)", (GRAPH,))
+    cur.execute("SELECT create_graph(%s)", (GRAPH,))
+
+
+def add_entities(cur) -> int:
+    cur.execute("""
+        SELECT entity_ref, kind, name, title, description, owner,
+               metadata->>'type', metadata->>'lifecycle'
+        FROM public.nodes
+    """)
+    rows = cur.fetchall()
+    for ref, kind, name, title, description, owner, type_, lifecycle in rows:
+        p = props({
+            "entity_ref": ref, "name": name, "title": title, "description": description,
+            "owner": owner, "type": type_, "lifecycle": lifecycle,
+        })
+        cypher(cur, f"CREATE (:{label(kind)} {p})")
+    return len(rows)
+
+
+def add_edges(cur) -> int:
+    cur.execute("SELECT source_ref, relation, target_ref, origin, confidence FROM public.edges")
+    rows = cur.fetchall()
+    for source, relation, target, origin, confidence in rows:
+        p = props({"origin": origin, "confidence": float(confidence) if confidence is not None else None})
+        cypher(cur, f"MATCH (a {{entity_ref: {q(source)}}}), (b {{entity_ref: {q(target)}}}) "
+                    f"CREATE (a)-[:{label(relation)} {p}]->(b)")
+    return len(rows)
+
+
+def add_documents(cur) -> tuple[int, int]:
+    cur.execute("""
+        SELECT d.id, d.path, d.title, count(DISTINCT c.id), array_agg(DISTINCT ce.entity_ref)
+        FROM public.documents d
+        JOIN public.chunks c ON c.document_id = d.id
+        JOIN public.chunk_entities ce ON ce.chunk_id = c.id
+        GROUP BY d.id, d.path, d.title
+    """)
+    docs = cur.fetchall()
+    links = 0
+    for doc_id, path, title, n_chunks, refs in docs:
+        p = props({"doc_id": doc_id, "name": path, "title": title or path, "chunks": n_chunks})
+        cypher(cur, f"CREATE (:Document {p})")
+        for ref in refs:
+            cypher(cur, f"MATCH (d:Document {{doc_id: {doc_id}}}), (e {{entity_ref: {q(ref)}}}) "
+                        f"CREATE (d)-[:DOCUMENTS]->(e)")
+            links += 1
+    return len(docs), links
+
+
+def main() -> None:
+    with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
+        reset_graph(cur)
+        n_nodes = add_entities(cur)
+        n_edges = add_edges(cur)
+        n_docs, n_links = add_documents(cur)
+        conn.commit()
+    print(f"AGE graph '{GRAPH}' rebuilt: {n_nodes} entities, {n_edges} edges, "
+          f"{n_docs} documents, {n_links} DOCUMENTS links")
 
 
 if __name__ == "__main__":
-    run(force="--force" in sys.argv)
+    main()
