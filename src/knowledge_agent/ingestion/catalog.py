@@ -101,3 +101,29 @@ def load(entities: list[dict]) -> None:
 
 if __name__ == "__main__":
     load(fetch())
+
+
+
+
+backstage:
+  system: system:default/entity-system
+
+docs:
+  repo: data/raw/repos/entity-system
+  branch: develop
+  mkdocs: mkdocs.yml
+  default_entity: system:default/entity-system
+  sections:
+    core/:                           [component:default/entity-system-core]
+    match/:                          [component:default/entity-system-match]
+    gdm-ingestor/:                   [component:default/gdm-ingestor, component:default/gdm-ingestor-v1]
+    gdm-data-ingestor/:              [component:default/gdm-data-ingestor, component:default/gdm-data-ingestor-v1]
+    rag-sync/:                       [component:default/rag-sync]
+    rfcs/ingestion-v1/:              [component:default/gdm-ingestor-v1, component:default/gdm-data-ingestor-v1]
+    runbooks/rag-sync-alerts/:       [component:default/rag-sync]
+    runbooks/match-alerts/:          [component:default/entity-system-match]
+    runbooks/ingestion-alerts/:      [component:default/gdm-ingestor, component:default/gdm-data-ingestor]
+    runbooks/pod-health-alerts/core.md:              [component:default/entity-system-core]
+    runbooks/pod-health-alerts/match.md:             [component:default/entity-system-match]
+    runbooks/pod-health-alerts/gdm-ingestor.md:      [component:default/gdm-ingestor]
+    runbooks/pod-health-alerts/gdm-data-ingestor.md: [component:default/gdm-data-ingestor]
