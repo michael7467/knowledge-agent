@@ -128,9 +128,14 @@ class Chunk:
     text: str
 
 
-def entities_for(rel_path: str, sections: dict[str, list[str]], default: str) -> list[str]:
+def entities_for(rel_path: str, sections: dict[str, list[str]], default: str,
+                 components: dict[str, str] | None = None) -> list[str]:
     if rel_path in sections:
         return sections[rel_path]
+    stem = rel_path.rsplit("/", 1)[-1].removesuffix(".md").lower()
+    hits = [name for name in (components or {}) if name in stem]
+    if hits:
+        return [components[max(hits, key=len)]]
     matches = [k for k in sections if k.endswith("/") and rel_path.startswith(k)]
     if matches:
         return sections[max(matches, key=len)]
@@ -230,15 +235,17 @@ def load(force: bool = False) -> None:
 
     n_docs = n_skipped = n_chunks = 0
     with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
-        cur.execute("SELECT entity_ref FROM nodes")
-        known = {r[0] for r in cur.fetchall()}
+        cur.execute("SELECT entity_ref, kind FROM nodes")
+        rows = cur.fetchall()
+        known = {r[0] for r in rows}
+        components = {ref.split("/", 1)[1].lower(): ref for ref, kind in rows if kind.lower() == "component"}
         unknown: set[str] = set()
 
         for f in files:
             rel = f.relative_to(docs_dir).as_posix()
             text = f.read_text(encoding="utf-8")
             digest = hashlib.sha256(text.encode()).hexdigest()
-            refs = entities_for(rel, sections, default)
+            refs = entities_for(rel, sections, default, components)
             unknown |= set(refs) - known
 
             cur.execute("SELECT id, content_hash FROM documents WHERE path = %s", (f"docs/{rel}",))
