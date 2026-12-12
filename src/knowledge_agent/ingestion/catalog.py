@@ -106,207 +106,74 @@ if __name__ == "__main__":
 
 from __future__ import annotations
 
-import hashlib
-import re
 import sys
-from dataclasses import dataclass
-from pathlib import Path
+import time
 
+import httpx
 import psycopg
 
 from knowledge_agent.config import settings
 
-MAX_CHARS = 3000
-OVERLAP_CHARS = 300
-MIN_CHARS = 200
-HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+BATCH = 64
+RETRIES = 5
 
 
-@dataclass
-class Chunk:
-    section: str
-    text: str
-
-
-def entities_for(rel_path: str, sections: dict[str, list[str]], default: str,
-                 components: dict[str, str] | None = None) -> list[str]:
-    if rel_path in sections:
-        return sections[rel_path]
-    stem = rel_path.rsplit("/", 1)[-1].removesuffix(".md").lower()
-    hits = [name for name in (components or {}) if name in stem]
-    if hits:
-        return [components[max(hits, key=len)]]
-    matches = [k for k in sections if k.endswith("/") and rel_path.startswith(k)]
-    if matches:
-        return sections[max(matches, key=len)]
-    return [default]
-
-
-def split_sections(markdown: str) -> tuple[str, list[tuple[str, str]]]:
-    title = ""
-    path: list[str] = []
-    sections: list[tuple[str, str]] = []
-    buf: list[str] = []
-    in_code = False
-
-    def flush():
-        body = "\n".join(buf).strip()
-        if body:
-            sections.append((" > ".join(p for p in path if p) or title or "Intro", body))
-        buf.clear()
-
-    for line in markdown.splitlines():
-        if line.lstrip().startswith("```"):
-            in_code = not in_code
-        m = None if in_code else HEADING.match(line)
-        if not m:
-            buf.append(line)
+def embed(client: httpx.Client, texts: list[str]) -> list[list[float]]:
+    payload = {
+        "model": settings.embedding_model,
+        "input": texts,
+        "dimensions": settings.embedding_dimensions,
+    }
+    for attempt in range(RETRIES):
+        r = client.post("/embeddings", json=payload)
+        if r.status_code in (429, 500, 502, 503, 504):
+            time.sleep(2 ** attempt)
             continue
-        level, text = len(m.group(1)), m.group(2)
-        if level == 1:
-            flush()
-            title = title or text
-            path = []
-        else:
-            flush()
-            path = (path + [""])[:level - 2] + [text]
-        buf.append(line)
-    flush()
-    return title, sections
+        r.raise_for_status()
+        data = sorted(r.json()["data"], key=lambda d: d["index"])
+        vectors = [d["embedding"] for d in data]
+        if vectors and len(vectors[0]) != settings.embedding_dimensions:
+            sys.exit(f"Got {len(vectors[0])} dimensions, expected {settings.embedding_dimensions}. "
+                     "The gateway may ignore 'dimensions'.")
+        return vectors
+    r.raise_for_status()
+    return []
 
 
-def cut_long(body: str) -> list[str]:
-    if len(body) <= MAX_CHARS:
-        return [body]
-    pieces, current = [], ""
-    for para in body.split("\n\n"):
-        if current and len(current) + len(para) + 2 > MAX_CHARS:
-            pieces.append(current.strip())
-            current = current[-OVERLAP_CHARS:]
-        current += para + "\n\n"
-        while len(current) > MAX_CHARS:
-            pieces.append(current[:MAX_CHARS].strip())
-            current = current[MAX_CHARS - OVERLAP_CHARS:]
-    if current.strip():
-        pieces.append(current.strip())
-    return pieces
+def to_pgvector(v: list[float]) -> str:
+    return "[" + ",".join(f"{x:.7f}" for x in v) + "]"
 
 
-def merge_tiny(sections: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    merged: list[tuple[str, str]] = []
-    pending_name, pending = "", ""
-    for section, body in sections:
-        if pending:
-            section = f"{pending_name}, {section}" if pending_name != section else section
-            body = f"{pending}\n\n{body}"
-            pending_name, pending = "", ""
-        if len(body) < MIN_CHARS:
-            pending_name, pending = section, body
-            continue
-        merged.append((section, body))
-    if pending:
-        if merged:
-            section, body = merged[-1]
-            merged[-1] = (f"{section}, {pending_name}", f"{body}\n\n{pending}")
-        else:
-            merged.append((pending_name, pending))
-    return merged
+def run(force: bool = False) -> None:
+    key = settings.llm_api_key.get_secret_value()
+    headers = {"Authorization": f"Bearer {key}"} if settings.llm_auth_header == "Authorization" \
+        else {settings.llm_auth_header: key}
 
+    with psycopg.connect(settings.database_url) as conn, \
+         httpx.Client(base_url=settings.llm_base_url, headers=headers, timeout=60) as client:
+        with conn.cursor() as cur:
+            if force:
+                cur.execute("UPDATE chunks SET embedding = NULL")
+            cur.execute("SELECT id, text FROM chunks WHERE embedding IS NULL ORDER BY id")
+            rows = cur.fetchall()
 
-FRONT_MATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.DOTALL)
-
-
-def strip_front_matter(markdown: str) -> tuple[dict[str, str], str]:
-    m = FRONT_MATTER.match(markdown)
-    if not m:
-        return {}, markdown
-    meta = {}
-    for line in m.group(1).splitlines():
-        key, sep, value = line.partition(":")
-        if sep and not line.startswith((" ", "\t", "-")):
-            meta[key.strip()] = value.strip().strip("'\"")
-    return meta, markdown[m.end():]
-
-
-def chunk_file(markdown: str, fallback_title: str) -> tuple[str, list[Chunk]]:
-    meta, markdown = strip_front_matter(markdown)
-    title, sections = split_sections(markdown)
-    title = meta.get("title") or title or fallback_title
-    chunks = []
-    for section, body in merge_tiny(sections):
-        for piece in cut_long(body):
-
-            chunks.append(Chunk(section, f"{title} | {section}\n\n{piece}"))
-    return title, chunks
-
-
-def load(force: bool = False) -> None:
-    cfg = settings.load_sources()["docs"]
-    docs_dir = Path(cfg["repo"]) / "docs"
-    sections = cfg.get("sections", {})
-    default = cfg["default_entity"]
-
-    files = sorted(docs_dir.rglob("*.md"))
-    if not files:
-        sys.exit(f"No .md files under {docs_dir}")
-
-    n_docs = n_skipped = n_chunks = 0
-    with psycopg.connect(settings.database_url) as conn, conn.cursor() as cur:
-        cur.execute("SELECT entity_ref, kind FROM nodes")
-        rows = cur.fetchall()
-        known = {r[0] for r in rows}
-        components = {ref.split("/", 1)[1].lower(): ref for ref, kind in rows if kind.lower() == "component"}
-        unknown: set[str] = set()
-
-        for f in files:
-            rel = f.relative_to(docs_dir).as_posix()
-            text = f.read_text(encoding="utf-8")
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            refs = entities_for(rel, sections, default, components)
-            unknown |= set(refs) - known
-
-            cur.execute("SELECT id, content_hash FROM documents WHERE path = %s", (f"docs/{rel}",))
-            row = cur.fetchone()
-            if row and row[1] == digest and not force:
-                n_skipped += 1
-                continue
-
-            title, chunks = chunk_file(text, f.stem.replace("-", " "))
-            cur.execute(
-                """INSERT INTO documents (entity_ref, path, title, content_hash)
-                   VALUES (%s, %s, %s, %s)
-                   ON CONFLICT (path) DO UPDATE
-                     SET entity_ref = EXCLUDED.entity_ref, title = EXCLUDED.title,
-                         content_hash = EXCLUDED.content_hash
-                   RETURNING id""",
-                (refs[0], f"docs/{rel}", title, digest),
-            )
-            doc_id = cur.fetchone()[0]
-            cur.execute("DELETE FROM chunks WHERE document_id = %s", (doc_id,))
-
-            for i, c in enumerate(chunks):
-                cur.execute(
-                    """INSERT INTO chunks (document_id, entity_ref, section, chunk_index, text)
-                       VALUES (%s, %s, %s, %s, %s) RETURNING id""",
-                    (doc_id, refs[0], c.section, i, c.text),
-                )
-                chunk_id = cur.fetchone()[0]
+        print(f"{len(rows)} chunks to embed with {settings.embedding_model} "
+              f"({settings.embedding_dimensions} dims)")
+        done = 0
+        for i in range(0, len(rows), BATCH):
+            batch = rows[i:i + BATCH]
+            vectors = embed(client, [text for _, text in batch])
+            with conn.cursor() as cur:
                 cur.executemany(
-                    "INSERT INTO chunk_entities (chunk_id, entity_ref) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    [(chunk_id, r) for r in refs],
+                    "UPDATE chunks SET embedding = %s::vector WHERE id = %s",
+                    [(to_pgvector(v), cid) for (cid, _), v in zip(batch, vectors)],
                 )
-            n_docs += 1
-            n_chunks += len(chunks)
-            print(f"  {rel}: {len(chunks)} chunks -> {', '.join(refs)}")
+            conn.commit()
+            done += len(batch)
+            print(f"  {done}/{len(rows)}")
 
-        conn.commit()
-
-    print(f"\nLoaded {n_docs} files, {n_chunks} chunks. Skipped {n_skipped} unchanged.")
-    if unknown:
-        print("WARNING: these refs are not in nodes (check names in Backstage / sources.yaml):")
-        for r in sorted(unknown):
-            print("   ", r)
+    print("Done.")
 
 
 if __name__ == "__main__":
-    load(force="--force" in sys.argv)
+    run(force="--force" in sys.argv)
