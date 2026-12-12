@@ -194,27 +194,44 @@ def cut_long(body: str) -> list[str]:
 
 def merge_tiny(sections: list[tuple[str, str]]) -> list[tuple[str, str]]:
     merged: list[tuple[str, str]] = []
-    pending = ""
+    pending_name, pending = "", ""
     for section, body in sections:
         if pending:
+            section = f"{pending_name}, {section}" if pending_name != section else section
             body = f"{pending}\n\n{body}"
-            pending = ""
+            pending_name, pending = "", ""
         if len(body) < MIN_CHARS:
-            pending = body
+            pending_name, pending = section, body
             continue
         merged.append((section, body))
     if pending:
         if merged:
             section, body = merged[-1]
-            merged[-1] = (section, f"{body}\n\n{pending}")
+            merged[-1] = (f"{section}, {pending_name}", f"{body}\n\n{pending}")
         else:
-            merged.append((sections[-1][0], pending))
+            merged.append((pending_name, pending))
     return merged
 
 
+FRONT_MATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+def strip_front_matter(markdown: str) -> tuple[dict[str, str], str]:
+    m = FRONT_MATTER.match(markdown)
+    if not m:
+        return {}, markdown
+    meta = {}
+    for line in m.group(1).splitlines():
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith((" ", "\t", "-")):
+            meta[key.strip()] = value.strip().strip("'\"")
+    return meta, markdown[m.end():]
+
+
 def chunk_file(markdown: str, fallback_title: str) -> tuple[str, list[Chunk]]:
+    meta, markdown = strip_front_matter(markdown)
     title, sections = split_sections(markdown)
-    title = title or fallback_title
+    title = meta.get("title") or title or fallback_title
     chunks = []
     for section, body in merge_tiny(sections):
         for piece in cut_long(body):
