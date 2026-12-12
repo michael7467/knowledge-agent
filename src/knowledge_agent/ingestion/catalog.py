@@ -118,6 +118,7 @@ from knowledge_agent.config import settings
 
 MAX_CHARS = 3000
 OVERLAP_CHARS = 300
+MIN_CHARS = 200
 HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 
 
@@ -186,11 +187,31 @@ def cut_long(body: str) -> list[str]:
     return pieces
 
 
+def merge_tiny(sections: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    pending = ""
+    for section, body in sections:
+        if pending:
+            body = f"{pending}\n\n{body}"
+            pending = ""
+        if len(body) < MIN_CHARS:
+            pending = body
+            continue
+        merged.append((section, body))
+    if pending:
+        if merged:
+            section, body = merged[-1]
+            merged[-1] = (section, f"{body}\n\n{pending}")
+        else:
+            merged.append((sections[-1][0], pending))
+    return merged
+
+
 def chunk_file(markdown: str, fallback_title: str) -> tuple[str, list[Chunk]]:
     title, sections = split_sections(markdown)
     title = title or fallback_title
     chunks = []
-    for section, body in sections:
+    for section, body in merge_tiny(sections):
         for piece in cut_long(body):
 
             chunks.append(Chunk(section, f"{title} | {section}\n\n{piece}"))
