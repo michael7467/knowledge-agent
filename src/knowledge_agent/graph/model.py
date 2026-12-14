@@ -74,55 +74,37 @@ def build_graph(entities: list[dict]) -> tuple[list[Node], list[Edge]]:
 
 from __future__ import annotations
 
-from knowledge_agent.retrieval.search import search
+import time
 
-SEARCH_TOOL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "search_docs",
-        "description": (
-            "Hybrid search (vector + keyword, RRF-fused) over the Entity System "
-            "documentation. Call this before answering any question about the Entity "
-            "System, its services, runbooks, RFCs, or ontology. Never answer from "
-            "memory, only from what this returns."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "A natural-language question or search phrase.",
-                },
-                "entity": {
-                    "type": "string",
-                    "description": (
-                        "Optional Backstage entity ref to scope the search, e.g. "
-                        "component:default/rag-sync. Omit to search everything."
-                    ),
-                },
-                "k": {
-                    "type": "integer",
-                    "description": "How many results to return.",
-                    "default": 5,
-                },
-            },
-            "required": ["query"],
-        },
-    },
-}
+import httpx
+
+from knowledge_agent.config import settings
+
+RETRIES = 5
 
 
-def run_search_tool(args: dict) -> list[dict]:
-    """Execute a search_docs tool call and return JSON-serializable hits."""
-    hits = search(args["query"], k=args.get("k", 5), entity=args.get("entity") or None)
-    return [
-        {
-            "path": h.path,
-            "section": h.section,
-            "text": h.text,
-            "score": round(h.score, 4),
-            "vector_rank": h.vector_rank,
-            "keyword_rank": h.keyword_rank,
-        }
-        for h in hits
-    ]
+def _client() -> httpx.Client:
+    key = settings.llm_api_key.get_secret_value()
+    headers = {"Authorization": f"Bearer {key}"} if settings.llm_auth_header == "Authorization" \
+        else {settings.llm_auth_header: key}
+    return httpx.Client(base_url=settings.llm_base_url, headers=headers, timeout=60)
+
+
+def chat(messages: list[dict], tools: list[dict] | None = None) -> dict:
+    """Call the gateway's chat endpoint. Returns the assistant message dict
+    (may contain 'content' and/or 'tool_calls'), same shape as OpenAI's
+    chat.completions response message -- mirrors the /embeddings call in
+    embed_chunks.py, same gateway, same auth, same retry policy."""
+    payload = {"model": settings.chat_model, "messages": messages}
+    if tools:
+        payload["tools"] = tools
+
+    with _client() as client:
+        for attempt in range(RETRIES):
+            r = client.post("/chat/completions", json=payload)
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(2 ** attempt)
+                continue
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]
+        r.raise_for_status()
