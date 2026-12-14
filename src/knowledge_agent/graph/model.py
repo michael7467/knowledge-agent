@@ -74,37 +74,58 @@ def build_graph(entities: list[dict]) -> tuple[list[Node], list[Edge]]:
 
 from __future__ import annotations
 
-import time
+import argparse
+import json
 
-import httpx
+from knowledge_agent.agent.generation import chat
+from knowledge_agent.agent.tools import SEARCH_TOOL_SCHEMA, run_search_tool
 
-from knowledge_agent.config import settings
+SYSTEM_PROMPT = """\
+You are the Entity System knowledge agent for the DCS Platform.
+Answer only using the search_docs tool. Call it for every question before
+answering, even if you think you know the answer. If search_docs doesn't
+surface the answer, say you don't know rather than guessing.
+Always cite the doc path and section you used."""
 
-RETRIES = 5
-
-
-def _client() -> httpx.Client:
-    key = settings.llm_api_key.get_secret_value()
-    headers = {"Authorization": f"Bearer {key}"} if settings.llm_auth_header == "Authorization" \
-        else {settings.llm_auth_header: key}
-    return httpx.Client(base_url=settings.llm_base_url, headers=headers, timeout=60)
+TOOLS = [SEARCH_TOOL_SCHEMA]
 
 
-def chat(messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """Call the gateway's chat endpoint. Returns the assistant message dict
-    (may contain 'content' and/or 'tool_calls'), same shape as OpenAI's
-    chat.completions response message -- mirrors the /embeddings call in
-    embed_chunks.py, same gateway, same auth, same retry policy."""
-    payload = {"model": settings.chat_model, "messages": messages}
-    if tools:
-        payload["tools"] = tools
+def answer(question: str, entity: str | None = None, max_tool_calls: int = 4) -> str:
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
 
-    with _client() as client:
-        for attempt in range(RETRIES):
-            r = client.post("/chat/completions", json=payload)
-            if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(2 ** attempt)
-                continue
-            r.raise_for_status()
-            return r.json()["choices"][0]["message"]
-        r.raise_for_status()
+    for _ in range(max_tool_calls):
+        msg = chat(messages, tools=TOOLS)
+        messages.append(msg)
+
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return msg.get("content") or ""
+
+        for call in calls:
+            args = json.loads(call["function"]["arguments"])
+            if entity and "entity" not in args:
+                args["entity"] = entity
+            result = run_search_tool(args)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps(result),
+            })
+
+    messages.append({"role": "user", "content": "Answer now with what you have, you're out of searches."})
+    return chat(messages).get("content") or ""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Ask the Entity System knowledge agent")
+    parser.add_argument("question")
+    parser.add_argument("--entity", help="e.g. component:default/rag-sync")
+    args = parser.parse_args()
+    print(answer(args.question, args.entity))
+
+
+if __name__ == "__main__":
+    main()
