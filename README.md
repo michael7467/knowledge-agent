@@ -1,7 +1,5 @@
 # RFC: Development of an AI Agent for Technical Knowledge Support in a Cloud Platform Environment
 
-> **Revision note (v2):** Updated after review from Fatih Küpelikılınç on PR #812. Key changes: storage moves from Neo4j to LightRAG on Postgres, aligned with the existing RAG as a Service XRD (#661); the custom LangGraph agent is dropped in favor of deploying as an `XAgent` (harness: `claude`); the catalog is queried live via the Backstage Catalog API instead of copied into a graph; project context is passed as a tool parameter instead of read from a local file; the platform LLM gateway is used for models; self-hosted Langfuse is dropped for now; tools are exposed as a plain MCP server over HTTP for this phase, with formal `XMCPServer` registration left as a later, platform-side step; the original GraphRAG (Postgres + pgvector + Apache AGE) design is kept only as a local comparison baseline, not part of the proposed architecture.
-
 ## 1. Summary
 
 This RFC proposes a proof-of-concept AI agent that answers technical questions for platform engineers and users, using the knowledge stored in Backstage.
@@ -133,12 +131,12 @@ The MCP gateway calls tools without forwarding the caller's identity, so the ser
 | Language and tooling | Python 3.12, uv, pytest, ruff, mypy |
 | Backstage access | Catalog API with a read-only token, queried live; TechDocs from source repositories or the TechDocs search index |
 | Retrieval and enrichment | LightRAG, Postgres-backed (`PGKVStorage`, `PGVectorStorage`, `PGGraphStorage`, `PGDocStatusStorage`), same configuration pattern as RAG as a Service (#661); local cross-encoder reranker over LightRAG's hybrid results |
-| Storage | Shared Postgres instance (per #661); no Neo4j |
+| Storage | Shared Postgres instance (per #661) |
 | Agent runtime | `XAgent`, `harness: claude` |
 | Tools | Plain MCP server over HTTP for this phase; `XMCPServer` registration (project-scoped) is a later, platform-side step |
 | Skills | Packaged as a skill within the existing `dcs-iotcore` plugin in `platform.shared.agent-skills` |
 | LLM and embeddings | Platform LLM gateway (model served there; no external or local model) |
-| Observability | Platform's existing `XAgent`/MCP tracing; structlog for ingestion. Self-hosted Langfuse dropped for now |
+| Observability | Platform's existing `XAgent`/MCP tracing; structlog for ingestion. |
 | Local runtime | Docker Compose, matching the #661 LightRAG-on-Postgres configuration |
 
 
