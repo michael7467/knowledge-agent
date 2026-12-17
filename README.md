@@ -75,7 +75,7 @@ flowchart TB
     end
 
     subgraph MCP["MCP server (HTTP); XMCPServer registration is a later step"]
-        GQ["get_entity, query_relationships: Catalog API calls, not graph copies"]
+        GQ["get_entity, query_relationships: live Catalog API calls"]
         SD["search_docs: LightRAG hybrid retrieval + reranker"]
         PC["get_project_context: project id received as a parameter"]
     end
