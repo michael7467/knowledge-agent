@@ -1,12 +1,14 @@
 # RFC: Development of an AI Agent for Technical Knowledge Support in a Cloud Platform Environment
 
+> Updated following review on PR #812.
+
 ## 1. Summary
 
 This RFC proposes a proof-of-concept AI agent that answers technical questions for platform engineers and users, using the knowledge stored in Backstage.
 
 **Problem.** Much of the platform knowledge already exists in Backstage, but it is spread across catalog entries and TechDocs pages. Finding an answer often means searching several places or asking a colleague, which interrupts both people. Some questions are hard to answer with keyword search alone, because they depend on how components relate to each other: which team owns a service, what depends on it, or where its data goes next. Developers also lack quick answers in the context of the repository they are working in.
 
-**Proposal.** The system answers questions over the Backstage catalog and TechDocs for one domain (IotCore), using LightRAG on Postgres, the same storage pattern as the platform's RAG as a Service (#661), rather than a bespoke graph database. The Backstage Catalog API is queried live for relationship facts (owners, dependencies, consumers); TechDocs are indexed into LightRAG for semantic and keyword retrieval, with a cross-encoder reranker over LightRAG's hybrid results, and LightRAG's own extraction adding relations TechDocs describe but the catalog doesn't capture. Retrieval is project-aware: when a developer works in a repository, its catalog entity is passed as context. The agent runs as a platform `XAgent` (harness: `claude`), exposing its tools over a plain MCP server (HTTP) for this phase, so they can be used by this project's agent and by developers' coding assistants; formal `XMCPServer` registration is a later, platform-side step. The prototype runs locally, with a path to production that is a configuration change rather than a rewrite.
+**Proposal.** The system answers questions over the Backstage catalog and TechDocs for one domain (IotCore), using LightRAG on Postgres, the same storage pattern as the platform's RAG as a Service (#661). The Backstage Catalog API is queried live for relationship facts (owners, dependencies, consumers); TechDocs are indexed into LightRAG for semantic and keyword retrieval, with a cross-encoder reranker over LightRAG's hybrid results, and LightRAG's own extraction adding relations TechDocs describe but the catalog doesn't capture. Retrieval is project-aware: when a developer works in a repository, its catalog entity is passed as context. The agent runs as a platform `XAgent` (harness: `claude`), exposing its tools over a plain MCP server (HTTP) for this phase, so they can be used by this project's agent and by developers' coding assistants; formal `XMCPServer` registration is a later, platform-side step. The prototype runs locally, with a path to production that is a configuration change.
 
 **Goals.** By the end of the internship, deliver a working prototype that:
 
@@ -109,8 +111,6 @@ The system has two pipelines. **Ingestion** runs offline, when documentation cha
 1. **Documentation ingestion.** TechDocs are chunked and ingested directly into LightRAG, which handles embedding and storage against Postgres (`PGKVStorage`, `PGVectorStorage`, `PGDocStatusStorage`) in line with the RAG as a Service pattern.
 2. **Relation extraction.** LightRAG's own extraction adds relations that TechDocs describe but the catalog doesn't capture (for example, which topic a service publishes to), stored via `PGGraphStorage`. **Caveat:** LightRAG's relations are undirected and keyed by node pair, so a pair like `PUBLISHES_TO`/`SUBSCRIBES_TO` on the same topic collapses into a single undirected edge (seen previously in the lightrag-sync project). Where direction matters, the catalog (queried live) takes precedence.
 
-
-
 **Querying**
 
 3. **Tools (MCP server).** Exposed as a plain MCP server over HTTP for this phase; formal `XMCPServer` registration is a later, platform-side step, outside this internship's scope.
@@ -138,9 +138,8 @@ The MCP gateway calls tools without forwarding the caller's identity, so the ser
 | Tools | Plain MCP server over HTTP for this phase; `XMCPServer` registration (project-scoped) is a later, platform-side step |
 | Skills | Packaged as a skill within the existing `dcs-iotcore` plugin in `platform.shared.agent-skills` |
 | LLM and embeddings | Platform LLM gateway (model served there; no external or local model) |
-| Observability | Platform's existing `XAgent`/MCP tracing; structlog for ingestion. |
+| Observability | Platform's existing `XAgent`/MCP tracing; structlog for ingestion |
 | Local runtime | Docker Compose, matching the #661 LightRAG-on-Postgres configuration |
-
 
 ## 4. Alternatives considered
 
@@ -198,7 +197,7 @@ The internship runs from 25 November 2026 to 29 January 2027, at about 20 hours 
 
 | Risk | Mitigation |
 |---|---|
-| Noisy LightRAG extraction, especially for relations | The catalog (live query) takes precedence over LightRAG-extracted relations where they disagree; directional relations are not taken from LightRAG enrichment alone (see 3.2); a sample of extracted relations is checked manually. |
+| Noisy LightRAG extraction, especially for relations | The catalog (live query) takes precedence over LightRAG-extracted relations where they disagree; directional relations are not relied on from LightRAG enrichment alone (see 3.2); a sample of extracted relations is checked manually. |
 | Outdated or contradictory documentation | Every answer cites its sources, so users can judge them. Conflicts between the catalog and TechDocs are flagged. |
 | No caller identity at the MCP gateway | Index and serve only content visible to everyone for this phase (see 3.3); revisit once the gateway forwards caller tokens. |
 
@@ -207,8 +206,8 @@ The internship runs from 25 November 2026 to 29 January 2027, at about 20 hours 
 | Date | Decision | Decided by |
 |---|---|---|
 | 16 December 2026 | Pilot scope: IotCore domain, 1–2 systems to start | Chiara Caravello |
-| 16 December 2026 | LightRAG on Postgres, not Neo4j, aligned with RAG as a Service (#661) | Fatih Küpelikılınç |
-| 16 December 2026 | Drop the custom agent; deploy as `XAgent` | Fatih Küpelikılınç |
-| 16 December 2026 | Query the Backstage catalog live via API, not copied into a graph | Fatih Küpelikılınç |
+| 16 December 2026 | LightRAG on Postgres, aligned with RAG as a Service (#661) | Fatih Küpelikılınç |
+| 16 December 2026 | Deploy as `XAgent` | Fatih Küpelikılınç |
+| 16 December 2026 | Query the Backstage catalog live via API | Fatih Küpelikılınç |
 | 16 December 2026 | Tools exposed as a plain MCP server for now; `XMCPServer` registration deferred to a later, platform-side step | Fatih Küpelikılınç |
 | 16 December 2026 | Keep the original GraphRAG design as a local-only comparison baseline | Chiara Caravello |
