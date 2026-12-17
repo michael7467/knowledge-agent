@@ -43,7 +43,7 @@ The first version covers one or two systems within the **IotCore** domain, not t
 | Backstage catalog | Domains, systems, components, APIs, resources, groups and their relationships | Queried live through the Catalog API for relationship questions |
 | TechDocs | Component and architecture documentation (Markdown) | Indexed into LightRAG (semantic + keyword retrieval), linked to the owning entity |
 | API definitions | OpenAPI / AsyncAPI specifications in the catalog | Indexed into LightRAG, linked to the API entity |
-| Current project identity | Which project/repository a question is being asked in context of | Passed as a tool parameter at call time, not read from a local file by the tool itself. See 3.2 for how each runtime resolves it. |
+| Current project identity | Which project/repository a question is being asked in context of | Passed as a tool parameter at call time; see 3.2 for how each runtime resolves it |
 
 The Q&A page is used as a basis for test questions. Microsoft Loop pages may be added in a later phase, if approved.
 
