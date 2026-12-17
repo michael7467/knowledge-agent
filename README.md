@@ -107,7 +107,7 @@ The system has two pipelines. **Ingestion** runs offline, when documentation cha
 **Ingestion**
 
 1. **Documentation ingestion.** TechDocs are chunked and ingested directly into LightRAG, which handles embedding and storage against Postgres (`PGKVStorage`, `PGVectorStorage`, `PGDocStatusStorage`) in line with the RAG as a Service pattern.
-2. **Relation extraction.** LightRAG's own extraction adds relations that TechDocs describe but the catalog doesn't capture (for example, which topic a service publishes to), stored via `PGGraphStorage`. **Caveat:** LightRAG's relations are undirected and keyed by node pair, so a pair like `PUBLISHES_TO`/`SUBSCRIBES_TO` on the same topic collapses into a single undirected edge (seen previously in the lightrag-sync project). Directional relationships are not relied on from LightRAG enrichment alone; where direction matters, the catalog (queried live) takes precedence.
+2. **Relation extraction.** LightRAG's own extraction adds relations that TechDocs describe but the catalog doesn't capture (for example, which topic a service publishes to), stored via `PGGraphStorage`. **Caveat:** LightRAG's relations are undirected and keyed by node pair, so a pair like `PUBLISHES_TO`/`SUBSCRIBES_TO` on the same topic collapses into a single undirected edge (seen previously in the lightrag-sync project). Where direction matters, the catalog (queried live) takes precedence.
 
 **Querying**
 
