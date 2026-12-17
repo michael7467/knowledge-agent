@@ -120,7 +120,7 @@ The system has two pipelines. **Ingestion** runs offline, when documentation cha
 4. **Agent.** Configured to run as an `XAgent` with `harness: claude`. The agent calls the MCP server's tools, routes the question implicitly through tool selection, and writes an answer with citations. When retrieval finds nothing relevant, it says it does not know. Developers' coding assistants call the same tools directly through the same MCP endpoint.
 5. **Observability.** Relies on the platform's existing tracing for `XAgent`/MCP gateway calls. Ingestion steps are logged with structlog, with a run ID and the duration of each step.
 
-The prototype runs locally against a LightRAG instance configured the same way as the RAG as a Service XRD (Postgres-backed), so moving it onto that service later is a configuration change, not a migration.
+The prototype runs locally against a LightRAG instance configured the same way as the RAG as a Service XRD (Postgres-backed), so moving it onto that service later is a configuration change.
 
 ### 3.3 Permissions
 
