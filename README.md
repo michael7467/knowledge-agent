@@ -154,7 +154,7 @@ The MCP gateway calls tools without forwarding the caller's identity, so the ser
 ## 5. Data, security and access
 
 - **Read-only:** the system never writes to Backstage or any production system.
-- **Least privilege:** the system uses a read-only Catalog API token with minimum scope, kept in a local `.env` file and never committed to Git.
+- **Least privilege:** the system uses a read-only Catalog API token with minimum scope, kept in a local `.env` file.
 - **No secrets or personal data** are indexed; content is filtered before it reaches the LLM.
 - **Local data:** the LightRAG index and traces stay on the company laptop during the prototype.
 - **Traceable answers:** every answer cites its sources.
