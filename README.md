@@ -31,7 +31,7 @@ The first version covers one or two systems within the **IotCore** domain, not t
 |---|---|---|
 | Relationship | Which team owns [component], and which components depend on it? | Catalog API (live query) |
 | Data flow | Where does a device reading go after it is received? | LightRAG index, enriched from TechDocs |
-| Documentation | How do I [common task] for [component]? | LightRAG index (TechDocs) |
+| Documentation | How do I configure lifecycle ingestion for gdm-ingestor? | LightRAG index (TechDocs) |
 | Project-aware | Which services will be affected if I change this API? | Current repository's entity (tool parameter) + catalog |
 
 ## 3. Proposed solution
