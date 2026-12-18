@@ -207,3 +207,50 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+"""Document sources: where ingestable content comes from."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Protocol
+
+
+@dataclass(frozen=True)
+class RawDocument:
+    """A document before sanitization, tagged with its catalog reference."""
+    text: str
+    source_path: Path
+    entity_ref: str  # e.g. "component:default/gdm-ingestor"
+
+
+class DocumentSource(Protocol):
+    """Anything that can yield raw documents for ingestion."""
+
+    def iter_documents(self) -> Iterator[RawDocument]:
+        ...
+
+
+class TechDocsSource:
+    """Reads markdown TechDocs from a local mirror of the catalog's docs tree."""
+
+    def __init__(self, docs_root: Path) -> None:
+        self._docs_root = docs_root
+
+    def iter_documents(self) -> Iterator[RawDocument]:
+        for path in sorted(self._docs_root.rglob("*.md")):
+            rel = path.relative_to(self._docs_root)
+            entity_ref = (
+                f"component:default/{rel.parts[0]}"
+                if len(rel.parts) > 1
+                else "component:default/unknown"
+            )
+            yield RawDocument(
+                text=path.read_text(encoding="utf-8"),
+                source_path=path,
+                entity_ref=entity_ref,
+            )
