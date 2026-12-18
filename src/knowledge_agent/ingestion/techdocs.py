@@ -71,3 +71,61 @@ class Chunk:
     text: str
     position: int
     embedding: list[float] | None = None
+
+
+
+"""Entrypoint: wires concrete implementations into the ingestion pipeline.
+
+Usage:
+    uv run python -m platform_tooling_rag.scripts.ingest
+"""
+import asyncio
+import logging
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from platform_tooling_rag.ingestion.pipeline import IngestionPipeline
+from platform_tooling_rag.ingestion.sanitizer import (
+    CompositeSanitizer,
+    PresidioSanitizer,
+    RegexSanitizer,
+)
+from platform_tooling_rag.ingestion.sources import TechDocsSource
+from platform_tooling_rag.rag.engine import build_rag
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parents[2]
+DOCS_PATH = ROOT / "data" / "raw" / "repos" / "entity-system" / "docs"
+WORKING_DIR = ROOT / "data" / "lightrag_workdir"
+
+
+async def main() -> None:
+    WORKING_DIR.mkdir(parents=True, exist_ok=True)
+
+    rag = await build_rag(WORKING_DIR)
+    pipeline = IngestionPipeline(
+        source=TechDocsSource(DOCS_PATH),
+        sanitizer=CompositeSanitizer(RegexSanitizer(), PresidioSanitizer()),
+        rag=rag,
+    )
+
+    try:
+        report = await pipeline.run()
+    finally:
+        await rag.finalize_storages()
+
+    logger.info("Ingestion complete.")
+    logger.info("  Ingested: %d", report.ingested)
+    logger.info("  Total redactions: %d", report.total_redactions)
+    if report.flagged_for_review:
+        logger.warning("  Flagged for manual review (%d):", len(report.flagged_for_review))
+        for path in report.flagged_for_review:
+            logger.warning("    - %s", path)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
