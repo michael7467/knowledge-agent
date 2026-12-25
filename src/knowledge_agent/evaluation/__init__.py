@@ -1,3 +1,10 @@
+kg = await rag.chunk_entity_relation_graph.get_knowledge_graph(node_label="*", max_nodes=5)
+edge = kg.edges[0]
+print(edge.__dict__ if hasattr(edge, "__dict__") else edge)
+node = await rag.chunk_entity_relation_graph.get_node(edge.source)
+print(node)
+
+
 """Entrypoint: generates a DRAFT candidate evaluation set spanning all four
 of LightRAG's query modes (naive, local, global, hybrid), from both TechDocs
 text and LightRAG's own extracted knowledge graph.
