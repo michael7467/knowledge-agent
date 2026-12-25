@@ -269,6 +269,9 @@ async def main() -> None:
 if __name__ == "__main__":
     asyncio.run(main()) 
 
+
+
+
 """Evaluation: candidate question generation and verification against
 authoritative sources (Catalog API, TechDocs) — never against LightRAG's
 own output, to avoid evaluating the system against its own mistakes."""
@@ -324,6 +327,44 @@ async def _complete(prompt: str) -> str:
         api_key=os.getenv("LLM_API_KEY"),
         base_url=os.getenv("LLM_BASE_URL"),
     )
+
+
+def _edge_field(edge, key: str, default: str = "") -> str:
+    """Edges from get_knowledge_graph() carry id/type/source/target at the
+    top level, but description/source_id/file_path/keywords are nested
+    inside a `properties` dict -- NOT top-level attributes. getattr(edge,
+    key, default) silently returns default for these, which is a real bug
+    found by inspecting raw edge.__dict__ output: every relationship
+    description was being passed to prompts as an empty string. Falls back
+    to getattr for safety in case a future LightRAG version flattens this."""
+    props = getattr(edge, "properties", None)
+    if isinstance(props, dict) and key in props:
+        return props[key]
+    return getattr(edge, key, default)
+
+
+async def _fetch_chunk_text(rag: LightRAG, source_id_field: str, max_chunks: int = 2, max_chars: int = 1500) -> str:
+    """Fetch the REAL source document text behind a node/edge's source_id
+    field, instead of trusting LightRAG's own synthesized `description`.
+    source_id_field may hold several chunk ids joined by "<SEP>" (LightRAG's
+    GRAPH_FIELD_SEP convention) when an entity/edge was extracted from
+    multiple chunks; this pulls the first few for grounding, not all of
+    them, to keep prompts and cost bounded."""
+    if not source_id_field:
+        return ""
+    chunk_ids = [c for c in source_id_field.split("<SEP>") if c][:max_chunks]
+    texts: list[str] = []
+    for chunk_id in chunk_ids:
+        try:
+            chunk = await rag.text_chunks.get_by_id(chunk_id)
+        except Exception:
+            continue
+        if not chunk:
+            continue
+        content = chunk.get("content") or chunk.get("text") or ""
+        if content:
+            texts.append(content[:max_chars])
+    return "\n---\n".join(texts)
 
 
 def _parse_json_items(raw: str, single_object_ok: bool = False) -> list[dict]:
@@ -408,16 +449,23 @@ class DocTextQuestionGenerator:
 # local: single graph edge based
 # ---------------------------------------------------------------------------
 
-_GRAPH_PROMPT = """Given this relationship extracted from technical documentation:
+_GRAPH_PROMPT = """Given this relationship extracted from technical documentation,
+and the REAL source document text it was extracted from:
 
 Entity A: {src} ({src_desc})
 Entity B: {tgt} ({tgt_desc})
 Relationship: {rel_desc}
 
+Source document excerpt (ground truth -- use this, not just the summaries above,
+for the reference answer):
+---
+{source_text}
+---
+
 Write ONE realistic question a platform engineer might ask that this relationship
-answers (ownership, dependency, or data flow), and the reference answer using
-ONLY the relationship info above. Tag it with a category:
-"ownership_dependency" or "data_flow".
+answers (ownership, dependency, or data flow). The reference answer MUST be
+supported by the source document excerpt above, not invented from the summaries
+alone. Tag it with a category: "ownership_dependency" or "data_flow".
 
 Return strict JSON: {{"question": "...", "reference_answer": "...", "category": "..."}}
 """
@@ -459,12 +507,14 @@ class GraphQuestionGenerator:
             src_node = await self._rag.chunk_entity_relation_graph.get_node(edge.source) or {}
             tgt_node = await self._rag.chunk_entity_relation_graph.get_node(edge.target) or {}
 
+            source_text = await _fetch_chunk_text(self._rag, _edge_field(edge, "source_id"))
             prompt = _GRAPH_PROMPT.format(
                 src=edge.source,
                 src_desc=src_node.get("description", ""),
                 tgt=edge.target,
                 tgt_desc=tgt_node.get("description", ""),
-                rel_desc=getattr(edge, "description", ""),
+                rel_desc=_edge_field(edge, "description"),
+                source_text=source_text or "(no source excerpt available -- use the summaries above)",
             )
             raw = await _complete(prompt)
             for item in _parse_json_items(raw, single_object_ok=True):
@@ -485,16 +535,26 @@ class GraphQuestionGenerator:
 # ---------------------------------------------------------------------------
 
 _MULTIHOP_PROMPT = """Given this two-step chain of relationships extracted from
-technical documentation:
+technical documentation, and the REAL source text behind each step:
 
 Step 1: {a} ({a_desc}) --[{rel1}]--> {b} ({b_desc})
+Step 1 source excerpt:
+---
+{source1}
+---
+
 Step 2: {b} --[{rel2}]--> {c} ({c_desc})
+Step 2 source excerpt:
+---
+{source2}
+---
 
 Write ONE realistic question a platform engineer might ask that can ONLY be
 answered by combining BOTH steps of this chain (not answerable from either
 step alone) -- for example an escalation, blast-radius, or "what happens if
-X changes" style question. Use ONLY the information above for the reference
-answer. Tag it with category "multi_hop".
+X changes" style question. The reference answer MUST be supported by the
+source excerpts above, not invented from the summaries alone. Tag it with
+category "multi_hop".
 
 Return strict JSON: {{"question": "...", "reference_answer": "..."}}
 """
@@ -535,7 +595,7 @@ class MultiHopQuestionGenerator:
             for edge2 in by_source.get(edge1.target, []):
                 if edge2.target == edge1.source:
                     continue  # skip trivial A -> B -> A
-                chains.append((edge1, edge2))
+                chains.append((edge1, edge2))  # type: ignore[arg-type]
 
         if not chains:
             return []
@@ -567,15 +627,19 @@ class MultiHopQuestionGenerator:
             node_a = await self._rag.chunk_entity_relation_graph.get_node(edge1.source) or {}
             node_b = await self._rag.chunk_entity_relation_graph.get_node(edge1.target) or {}
             node_c = await self._rag.chunk_entity_relation_graph.get_node(edge2.target) or {}
+            source1 = await _fetch_chunk_text(self._rag, _edge_field(edge1, "source_id"))
+            source2 = await _fetch_chunk_text(self._rag, _edge_field(edge2, "source_id"))
             prompt = _MULTIHOP_PROMPT.format(
                 a=edge1.source,
                 a_desc=node_a.get("description", ""),
                 b=edge1.target,
                 b_desc=node_b.get("description", ""),
-                rel1=getattr(edge1, "description", ""),
+                rel1=_edge_field(edge1, "description"),
+                source1=source1 or "(no source excerpt available)",
                 c=edge2.target,
                 c_desc=node_c.get("description", ""),
-                rel2=getattr(edge2, "description", ""),
+                rel2=_edge_field(edge2, "description"),
+                source2=source2 or "(no source excerpt available)",
             )
             raw = await _complete(prompt)
             for item in _parse_json_items(raw, single_object_ok=True):
@@ -600,11 +664,17 @@ _HUB_PROMPT = """Entity: {hub} ({hub_desc})
 Its known relationships to other components:
 {relationships}
 
+Real source document excerpts backing these relationships (ground truth):
+---
+{source_text}
+---
+
 Write ONE broad question a platform engineer might ask that requires
 understanding SEVERAL of these relationships together (not just one) --
 for example about the entity's overall role, its blast radius, or everything
-that connects to it. Use ONLY the information above for the reference answer.
-Tag it with category "data_flow".
+that connects to it. The reference answer MUST be supported by the source
+excerpts above, not invented from the summaries alone. Tag it with category
+"data_flow".
 
 Return strict JSON: {{"question": "...", "reference_answer": "..."}}
 """
@@ -656,16 +726,21 @@ class HubQuestionGenerator:
             edges = by_node[hub][: self._edges_per_hub]
             hub_node = await self._rag.chunk_entity_relation_graph.get_node(hub) or {}
             rel_lines = []
+            source_texts = []
             for e in edges:
                 tgt_node = await self._rag.chunk_entity_relation_graph.get_node(e.target) or {}
                 rel_lines.append(
-                    f"- {hub} --[{getattr(e, 'description', '')}]--> "
+                    f"- {hub} --[{_edge_field(e, 'description')}]--> "
                     f"{e.target} ({tgt_node.get('description', '')})"
                 )
+                chunk_text = await _fetch_chunk_text(self._rag, _edge_field(e, "source_id"), max_chunks=1)
+                if chunk_text:
+                    source_texts.append(chunk_text)
             prompt = _HUB_PROMPT.format(
                 hub=hub,
                 hub_desc=hub_node.get("description", ""),
                 relationships="\n".join(rel_lines),
+                source_text="\n---\n".join(source_texts) or "(no source excerpts available)",
             )
             raw = await _complete(prompt)
             for item in _parse_json_items(raw, single_object_ok=True):
