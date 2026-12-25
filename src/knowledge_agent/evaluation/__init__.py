@@ -274,10 +274,9 @@ if __name__ == "__main__":
 
 """Evaluation: candidate question generation and verification against
 authoritative sources (Catalog API, TechDocs) — never against LightRAG's
-own output, to avoid evaluating the system against its own mistakes."""
+own output, to avoid evaluating the system against its own mistakes.
 
-
-"""Candidate question generation. Four strategies, same output shape, each
+Candidate question generation. Four strategies, same output shape, each
 tagged with a target_mode so later evaluation can test whether LightRAG's
 corresponding query mode (naive / local / global / hybrid) actually answers
 it correctly:
@@ -313,6 +312,13 @@ class CandidateQuestion:
     source: str  # file path, "entity_a -> entity_b", a chain, or "hub:<entity>"
     target_mode: str = "hybrid"  # naive | local | global | hybrid
     verified: bool = False
+    # Real LightRAG chunk ids the reference answer was grounded in (via
+    # _fetch_chunk_text's source_id -> text_chunks.get_by_id lookup), so
+    # retrieval metrics (Precision@K, Recall@K, Hit Rate@K, MRR) have a
+    # machine-checkable ground truth to compare retrieved chunk ids against.
+    # Empty for naive/doc-text candidates, which are grounded at the
+    # document level (`source` is already the file path), not a chunk id.
+    source_chunk_ids: list[str] = field(default_factory=list)
 
 
 class QuestionGenerator(Protocol):
@@ -343,6 +349,17 @@ def _edge_field(edge, key: str, default: str = "") -> str:
     return getattr(edge, key, default)
 
 
+def _chunk_ids(source_id_field: str, max_chunks: int = 2) -> list[str]:
+    """Pure string split of a node/edge's source_id field into the real
+    chunk ids behind it (LightRAG's GRAPH_FIELD_SEP="<SEP>" convention).
+    No DB/LLM call -- safe to call anywhere _fetch_chunk_text is also
+    called, to carry the same ids forward as ground truth on the
+    candidate, instead of discarding them after building the prompt."""
+    if not source_id_field:
+        return []
+    return [c for c in source_id_field.split("<SEP>") if c][:max_chunks]
+
+
 async def _fetch_chunk_text(rag: LightRAG, source_id_field: str, max_chunks: int = 2, max_chars: int = 1500) -> str:
     """Fetch the REAL source document text behind a node/edge's source_id
     field, instead of trusting LightRAG's own synthesized `description`.
@@ -352,7 +369,7 @@ async def _fetch_chunk_text(rag: LightRAG, source_id_field: str, max_chunks: int
     them, to keep prompts and cost bounded."""
     if not source_id_field:
         return ""
-    chunk_ids = [c for c in source_id_field.split("<SEP>") if c][:max_chunks]
+    chunk_ids = _chunk_ids(source_id_field, max_chunks=max_chunks)
     texts: list[str] = []
     for chunk_id in chunk_ids:
         try:
@@ -507,7 +524,9 @@ class GraphQuestionGenerator:
             src_node = await self._rag.chunk_entity_relation_graph.get_node(edge.source) or {}
             tgt_node = await self._rag.chunk_entity_relation_graph.get_node(edge.target) or {}
 
-            source_text = await _fetch_chunk_text(self._rag, _edge_field(edge, "source_id"))
+            edge_source_id = _edge_field(edge, "source_id")
+            source_text = await _fetch_chunk_text(self._rag, edge_source_id)
+            chunk_ids = _chunk_ids(edge_source_id)
             prompt = _GRAPH_PROMPT.format(
                 src=edge.source,
                 src_desc=src_node.get("description", ""),
@@ -525,6 +544,7 @@ class GraphQuestionGenerator:
                         category=item["category"],
                         source=f"{edge.source} -> {edge.target}",
                         target_mode="local",
+                        source_chunk_ids=chunk_ids,
                     )
                 )
         return candidates
@@ -627,8 +647,11 @@ class MultiHopQuestionGenerator:
             node_a = await self._rag.chunk_entity_relation_graph.get_node(edge1.source) or {}
             node_b = await self._rag.chunk_entity_relation_graph.get_node(edge1.target) or {}
             node_c = await self._rag.chunk_entity_relation_graph.get_node(edge2.target) or {}
-            source1 = await _fetch_chunk_text(self._rag, _edge_field(edge1, "source_id"))
-            source2 = await _fetch_chunk_text(self._rag, _edge_field(edge2, "source_id"))
+            edge1_source_id = _edge_field(edge1, "source_id")
+            edge2_source_id = _edge_field(edge2, "source_id")
+            source1 = await _fetch_chunk_text(self._rag, edge1_source_id)
+            source2 = await _fetch_chunk_text(self._rag, edge2_source_id)
+            chunk_ids = _chunk_ids(edge1_source_id) + _chunk_ids(edge2_source_id)
             prompt = _MULTIHOP_PROMPT.format(
                 a=edge1.source,
                 a_desc=node_a.get("description", ""),
@@ -650,6 +673,7 @@ class MultiHopQuestionGenerator:
                         category="multi_hop",
                         source=f"{edge1.source} -> {edge1.target} -> {edge2.target}",
                         target_mode="hybrid",
+                        source_chunk_ids=chunk_ids,
                     )
                 )
         return candidates
@@ -727,15 +751,18 @@ class HubQuestionGenerator:
             hub_node = await self._rag.chunk_entity_relation_graph.get_node(hub) or {}
             rel_lines = []
             source_texts = []
+            chunk_ids: list[str] = []
             for e in edges:
                 tgt_node = await self._rag.chunk_entity_relation_graph.get_node(e.target) or {}
                 rel_lines.append(
                     f"- {hub} --[{_edge_field(e, 'description')}]--> "
                     f"{e.target} ({tgt_node.get('description', '')})"
                 )
-                chunk_text = await _fetch_chunk_text(self._rag, _edge_field(e, "source_id"), max_chunks=1)
+                e_source_id = _edge_field(e, "source_id")
+                chunk_text = await _fetch_chunk_text(self._rag, e_source_id, max_chunks=1)
                 if chunk_text:
                     source_texts.append(chunk_text)
+                chunk_ids.extend(_chunk_ids(e_source_id, max_chunks=1))
             prompt = _HUB_PROMPT.format(
                 hub=hub,
                 hub_desc=hub_node.get("description", ""),
@@ -751,6 +778,7 @@ class HubQuestionGenerator:
                         category="data_flow",
                         source=f"hub:{hub}",
                         target_mode="global",
+                        source_chunk_ids=chunk_ids,
                     )
                 )
         return candidates
