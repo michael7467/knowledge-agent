@@ -1,11 +1,283 @@
+"""Entrypoint: generates a DRAFT candidate evaluation set spanning all four
+of LightRAG's query modes (naive, local, global, hybrid), from both TechDocs
+text and LightRAG's own extracted knowledge graph.
+
+This is NOT the golden dataset — it is unverified candidates for expert
+review (see evaluation/generators.py module docstring). Verification against
+authoritative sources (Catalog API, TechDocs) happens separately, per
+evaluation/verification.py, once those tools exist.
+
+Four generators, each targeting one query mode so later evaluation can test
+whether that mode actually answers its candidates correctly:
+  - DocTextQuestionGenerator  -> naive  (one document, one fact)
+  - GraphQuestionGenerator    -> local  (one graph edge)
+  - MultiHopQuestionGenerator -> hybrid (two chained edges, genuine multi-hop)
+  - HubQuestionGenerator      -> global (one hub entity's several relationships)
+
+Cost control: the graph-based generators sample edges/chains/hubs BEFORE
+making any LLM call (not after), so cost scales with your target counts,
+not with the full graph size. Doc-text candidates are cheap enough (one call
+per source document) that they're generated in full, then stratified-sampled
+down to their target afterward for even coverage across docs/ subfolders.
+
+Usage:
+    uv run python -m platform_tooling_rag.scripts.generate_eval_set
+    uv run python -m platform_tooling_rag.scripts.generate_eval_set --max-candidates 200
+    uv run python -m platform_tooling_rag.scripts.generate_eval_set \\
+        --naive-count 50 --local-count 50 --hybrid-count 70 --global-count 30
+    uv run python -m platform_tooling_rag.scripts.generate_eval_set --skip-doc-text
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import random
+from collections import defaultdict
+from pathlib import Path
+from typing import Callable, Sequence
+
+from dotenv import load_dotenv
+
+from platform_tooling_rag.evaluation.generators import (
+    CandidateQuestion,
+    CandidateSet,
+    DocTextQuestionGenerator,
+    GraphQuestionGenerator,
+    HubQuestionGenerator,
+    MultiHopQuestionGenerator,
+)
+from platform_tooling_rag.rag.engine import build_rag
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parents[2]
+DOCS_PATH = ROOT / "data" / "raw" / "repos" / "entity-system" / "docs"
+WORKING_DIR = ROOT / "data" / "lightrag_workdir"
+OUTPUT_PATH = ROOT / "data" / "eval" / "candidate_questions.json"
+
+_VALID_CATEGORIES = {
+    "ownership_dependency",
+    "data_flow",
+    "documentation",
+    "multi_hop",
+}
+_MIN_ANSWER_CHARS = 10
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--docs-root", type=Path, default=DOCS_PATH)
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
+    parser.add_argument(
+        "--max-nodes",
+        type=int,
+        default=1000,
+        help="Max graph nodes pulled from LightRAG for the graph-based generators "
+        "(default: %(default)s). Edges/chains/hubs are then sampled down from "
+        "this subgraph BEFORE any LLM call.",
+    )
+    parser.add_argument("--naive-count", type=int, default=50, help="Target doc-text (naive) candidates.")
+    parser.add_argument("--local-count", type=int, default=50, help="Target single-edge (local) candidates.")
+    parser.add_argument("--hybrid-count", type=int, default=70, help="Target 2-hop chain (hybrid) candidates.")
+    parser.add_argument("--global-count", type=int, default=30, help="Target hub-based (global) candidates.")
+    parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=200,
+        help="Final safety cap after combining all buckets (default: %(default)s). "
+        "Pass 0 for no cap.",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--skip-doc-text", action="store_true")
+    parser.add_argument("--skip-local", action="store_true")
+    parser.add_argument("--skip-hybrid", action="store_true")
+    parser.add_argument("--skip-global", action="store_true")
+    return parser.parse_args()
+
+
+def _sanity_filter(candidates: list[CandidateQuestion]) -> list[CandidateQuestion]:
+    """Drop obviously-broken candidates. Cannot certify a candidate is
+    *good* -- only that it's not obvious junk. Real quality judgment still
+    needs a human reviewer (output here is always a DRAFT)."""
+    kept: list[CandidateQuestion] = []
+    seen_questions: set[str] = set()
+    dropped = 0
+    for c in candidates:
+        question = (c.question or "").strip()
+        answer = (c.reference_answer or "").strip()
+        category = (c.category or "").strip()
+
+        if not question or not answer:
+            dropped += 1
+            continue
+        if len(answer) < _MIN_ANSWER_CHARS:
+            dropped += 1
+            continue
+        if category not in _VALID_CATEGORIES:
+            dropped += 1
+            continue
+        if question.strip().lower() == answer.strip().lower():
+            dropped += 1
+            continue
+        key = question.strip().lower()
+        if key in seen_questions:
+            dropped += 1
+            continue
+        seen_questions.add(key)
+        kept.append(c)
+
+    if dropped:
+        logger.info("    sanity filter dropped %d/%d", dropped, len(candidates))
+    return kept
+
+
+def _stratified_sample(
+    candidates: Sequence[CandidateQuestion],
+    group_key: Callable[[CandidateQuestion], str],
+    limit: int,
+    rng: random.Random,
+) -> list[CandidateQuestion]:
+    if limit <= 0 or not candidates:
+        return []
+    groups: dict[str, list[CandidateQuestion]] = defaultdict(list)
+    for c in candidates:
+        groups[group_key(c)].append(c)
+    for group in groups.values():
+        rng.shuffle(group)
+
+    order = list(groups.keys())
+    rng.shuffle(order)
+    iterators = {key: iter(groups[key]) for key in order}
+
+    selected: list[CandidateQuestion] = []
+    active = list(order)
+    while active and len(selected) < limit:
+        for key in list(active):
+            try:
+                selected.append(next(iterators[key]))
+            except StopIteration:
+                active.remove(key)
+                continue
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def _doc_text_group(candidate: CandidateQuestion) -> str:
+    parts = Path(candidate.source).parts
+    return parts[0] if parts else "misc"
+
+
+async def main() -> None:
+    args = parse_args()
+    WORKING_DIR.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(args.seed)
+
+    final_by_mode: dict[str, list[CandidateQuestion]] = {
+        "naive": [],
+        "local": [],
+        "hybrid": [],
+        "global": [],
+    }
+
+    if not args.skip_doc_text and args.naive_count > 0:
+        logger.info("Generating naive (doc-text) candidates from %s ...", args.docs_root)
+        doc_gen = DocTextQuestionGenerator(args.docs_root)
+        raw_doc = _sanity_filter(await doc_gen.generate())
+        final_by_mode["naive"] = _stratified_sample(raw_doc, _doc_text_group, args.naive_count, rng)
+        logger.info("  naive: %d raw -> %d sampled", len(raw_doc), len(final_by_mode["naive"]))
+    else:
+        logger.info("Skipping naive (doc-text) generation.")
+
+    need_rag = not (args.skip_local and args.skip_hybrid and args.skip_global)
+    if need_rag:
+        logger.info("Connecting to LightRAG (working_dir=%s) ...", WORKING_DIR)
+        rag = await build_rag(WORKING_DIR)
+        try:
+            if not args.skip_local and args.local_count > 0:
+                logger.info("Generating local (single-edge) candidates ...")
+                local_gen = GraphQuestionGenerator(
+                    rag, max_nodes=args.max_nodes, max_edges=args.local_count, seed=args.seed
+                )
+                final_by_mode["local"] = _sanity_filter(await local_gen.generate())
+                logger.info("  local: %d candidates", len(final_by_mode["local"]))
+            else:
+                logger.info("Skipping local generation.")
+
+            if not args.skip_hybrid and args.hybrid_count > 0:
+                logger.info("Generating hybrid (multi-hop) candidates ...")
+                hybrid_gen = MultiHopQuestionGenerator(
+                    rag, max_nodes=args.max_nodes, max_chains=args.hybrid_count, seed=args.seed + 1
+                )
+                final_by_mode["hybrid"] = _sanity_filter(await hybrid_gen.generate())
+                logger.info("  hybrid: %d candidates", len(final_by_mode["hybrid"]))
+            else:
+                logger.info("Skipping hybrid generation.")
+
+            if not args.skip_global and args.global_count > 0:
+                logger.info("Generating global (hub) candidates ...")
+                global_gen = HubQuestionGenerator(
+                    rag, max_nodes=args.max_nodes, max_hubs=args.global_count, seed=args.seed + 2
+                )
+                final_by_mode["global"] = _sanity_filter(await global_gen.generate())
+                logger.info("  global: %d candidates", len(final_by_mode["global"]))
+            else:
+                logger.info("Skipping global generation.")
+        finally:
+            await rag.finalize_storages()
+
+    combined: list[CandidateQuestion] = []
+    for mode_candidates in final_by_mode.values():
+        combined.extend(mode_candidates)
+    rng.shuffle(combined)
+
+    if args.max_candidates > 0 and len(combined) > args.max_candidates:
+        logger.info(
+            "Trimming %d combined candidates down to --max-candidates %d",
+            len(combined),
+            args.max_candidates,
+        )
+        combined = combined[: args.max_candidates]
+
+    candidate_set = CandidateSet()
+    candidate_set.extend_from(combined)
+
+    mode_counts = {mode: len(c) for mode, c in final_by_mode.items()}
+    logger.info("Final set: %d total -- by mode: %s", len(combined), mode_counts)
+
+    doc_folder_counts: dict[str, int] = defaultdict(int)
+    for c in final_by_mode["naive"]:
+        doc_folder_counts[_doc_text_group(c)] += 1
+    if doc_folder_counts:
+        logger.info("  naive coverage by folder: %s", dict(sorted(doc_folder_counts.items())))
+
+    candidate_set.to_json(args.output)
+    logger.info("Wrote %d total candidates to %s", len(candidate_set.candidates), args.output)
+    logger.info("Reminder: these are DRAFT candidates. Run verification before using as golden data.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main()) 
+
 """Evaluation: candidate question generation and verification against
 authoritative sources (Catalog API, TechDocs) — never against LightRAG's
 own output, to avoid evaluating the system against its own mistakes."""
 
 
-"""Candidate question generation. Two strategies, same output shape:
-doc-text based (grounded in raw TechDocs) and graph based (grounded in
-LightRAG's own extracted entities/relationships).
+"""Candidate question generation. Four strategies, same output shape, each
+tagged with a target_mode so later evaluation can test whether LightRAG's
+corresponding query mode (naive / local / global / hybrid) actually answers
+it correctly:
+
+  - DocTextQuestionGenerator  -> target_mode="naive"  (one document, one fact)
+  - GraphQuestionGenerator    -> target_mode="local"  (one graph edge)
+  - MultiHopQuestionGenerator -> target_mode="hybrid" (two chained edges,
+    genuine multi-hop -- unanswerable from either edge alone)
+  - HubQuestionGenerator      -> target_mode="global" (one well-connected
+    entity's several relationships synthesized together)
 
 Output is always a DRAFT for expert review — never the final golden dataset.
 """
@@ -13,6 +285,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -26,7 +300,8 @@ class CandidateQuestion:
     question: str
     reference_answer: str
     category: str
-    source: str  # file path, or "entity_a -> entity_b" for graph-based
+    source: str  # file path, "entity_a -> entity_b", a chain, or "hub:<entity>"
+    target_mode: str = "hybrid"  # naive | local | global | hybrid
     verified: bool = False
 
 
@@ -34,6 +309,43 @@ class QuestionGenerator(Protocol):
     async def generate(self) -> list[CandidateQuestion]:
         ...
 
+
+async def _complete(prompt: str) -> str:
+    return await openai_complete_if_cache(
+        os.getenv("LLM_MODEL", "gpt-4o-mini"),
+        prompt,
+        api_key=os.getenv("LLM_API_KEY"),
+        base_url=os.getenv("LLM_BASE_URL"),
+    )
+
+
+def _parse_json_items(raw: str, single_object_ok: bool = False) -> list[dict]:
+    text = raw.strip()
+    # Strip a ```json ... ``` or ``` ... ``` fence if the model wrapped its
+    # answer in one despite being asked for strict JSON -- without this, a
+    # fenced response silently parses to zero candidates with no warning.
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines:
+            lines = lines[1:]  # drop opening fence (``` or ```json)
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if single_object_ok and isinstance(parsed, dict):
+        return [parsed]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# naive: doc-text based
+# ---------------------------------------------------------------------------
 
 _DOC_PROMPT = """You are generating evaluation questions for a technical Q&A system.
 Below is a TechDocs page. Generate up to 2 candidate questions a platform engineer
@@ -54,7 +366,8 @@ Document ({source_file}):
 
 
 class DocTextQuestionGenerator:
-    """Generates candidates from raw TechDocs content."""
+    """Generates candidates from raw TechDocs content. target_mode="naive":
+    answerable by plain vector/semantic search over one chunk, no graph needed."""
 
     def __init__(self, docs_root: Path) -> None:
         self._docs_root = docs_root
@@ -70,12 +383,7 @@ class DocTextQuestionGenerator:
                 source_file=str(path.relative_to(self._docs_root)),
                 content=content[:6000],
             )
-            raw = await openai_complete_if_cache(
-                os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                prompt,
-                api_key=os.getenv("LLM_API_KEY"),
-                base_url=os.getenv("LLM_BASE_URL"),
-            )
+            raw = await _complete(prompt)
             for item in _parse_json_items(raw):
                 candidates.append(
                     CandidateQuestion(
@@ -83,10 +391,15 @@ class DocTextQuestionGenerator:
                         reference_answer=item["reference_answer"],
                         category=item["category"],
                         source=str(path.relative_to(self._docs_root)),
+                        target_mode="naive",
                     )
                 )
         return candidates
 
+
+# ---------------------------------------------------------------------------
+# local: single graph edge based
+# ---------------------------------------------------------------------------
 
 _GRAPH_PROMPT = """Given this relationship extracted from technical documentation:
 
@@ -97,25 +410,45 @@ Relationship: {rel_desc}
 Write ONE realistic question a platform engineer might ask that this relationship
 answers (ownership, dependency, or data flow), and the reference answer using
 ONLY the relationship info above. Tag it with a category:
-"ownership_dependency", "data_flow", or "multi_hop".
+"ownership_dependency" or "data_flow".
 
 Return strict JSON: {{"question": "...", "reference_answer": "...", "category": "..."}}
 """
 
 
 class GraphQuestionGenerator:
-    """Generates candidates from LightRAG's own extracted knowledge graph."""
+    """Generates candidates from single edges in LightRAG's own extracted
+    knowledge graph. target_mode="local": answerable from vector search plus
+    one entity's immediate graph neighborhood.
 
-    def __init__(self, rag: LightRAG, max_nodes: int = 1000) -> None:
+    max_edges, when set, randomly samples that many edges BEFORE making any
+    LLM call, so cost scales with your target candidate count instead of the
+    full graph size -- important once max_nodes pulls in a large subgraph.
+    """
+
+    def __init__(
+        self,
+        rag: LightRAG,
+        max_nodes: int = 1000,
+        max_edges: int | None = None,
+        seed: int = 0,
+    ) -> None:
         self._rag = rag
         self._max_nodes = max_nodes
+        self._max_edges = max_edges
+        self._rng = random.Random(seed)
 
     async def generate(self) -> list[CandidateQuestion]:
         kg = await self._rag.chunk_entity_relation_graph.get_knowledge_graph(
             node_label="*", max_nodes=self._max_nodes
         )
+        edges = list(kg.edges)
+        if self._max_edges is not None and len(edges) > self._max_edges:
+            self._rng.shuffle(edges)
+            edges = edges[: self._max_edges]
+
         candidates: list[CandidateQuestion] = []
-        for edge in kg.edges:
+        for edge in edges:
             src_node = await self._rag.chunk_entity_relation_graph.get_node(edge.source) or {}
             tgt_node = await self._rag.chunk_entity_relation_graph.get_node(edge.target) or {}
 
@@ -126,12 +459,7 @@ class GraphQuestionGenerator:
                 tgt_desc=tgt_node.get("description", ""),
                 rel_desc=getattr(edge, "description", ""),
             )
-            raw = await openai_complete_if_cache(
-                os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                prompt,
-                api_key=os.getenv("LLM_API_KEY"),
-                base_url=os.getenv("LLM_BASE_URL"),
-            )
+            raw = await _complete(prompt)
             for item in _parse_json_items(raw, single_object_ok=True):
                 candidates.append(
                     CandidateQuestion(
@@ -139,21 +467,211 @@ class GraphQuestionGenerator:
                         reference_answer=item["reference_answer"],
                         category=item["category"],
                         source=f"{edge.source} -> {edge.target}",
+                        target_mode="local",
                     )
                 )
         return candidates
 
 
-def _parse_json_items(raw: str, single_object_ok: bool = False) -> list[dict]:
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(parsed, list):
-        return parsed
-    if single_object_ok and isinstance(parsed, dict):
-        return [parsed]
-    return []
+# ---------------------------------------------------------------------------
+# hybrid: multi-hop chain based
+# ---------------------------------------------------------------------------
+
+_MULTIHOP_PROMPT = """Given this two-step chain of relationships extracted from
+technical documentation:
+
+Step 1: {a} ({a_desc}) --[{rel1}]--> {b} ({b_desc})
+Step 2: {b} --[{rel2}]--> {c} ({c_desc})
+
+Write ONE realistic question a platform engineer might ask that can ONLY be
+answered by combining BOTH steps of this chain (not answerable from either
+step alone) -- for example an escalation, blast-radius, or "what happens if
+X changes" style question. Use ONLY the information above for the reference
+answer. Tag it with category "multi_hop".
+
+Return strict JSON: {{"question": "...", "reference_answer": "..."}}
+"""
+
+
+class MultiHopQuestionGenerator:
+    """Generates genuine 2-hop chain questions (A -> B -> C) purely from
+    graph structure already available via get_knowledge_graph -- no
+    dependency on chunk-storage internals. target_mode="hybrid": requires
+    traversing beyond one entity's immediate neighborhood.
+
+    Chains are enumerated and sampled BEFORE any LLM call, so cost scales
+    with max_chains, not with the full graph's edge count.
+    """
+
+    def __init__(
+        self,
+        rag: LightRAG,
+        max_nodes: int = 1000,
+        max_chains: int = 50,
+        seed: int = 1,
+    ) -> None:
+        self._rag = rag
+        self._max_nodes = max_nodes
+        self._max_chains = max_chains
+        self._rng = random.Random(seed)
+
+    async def generate(self) -> list[CandidateQuestion]:
+        kg = await self._rag.chunk_entity_relation_graph.get_knowledge_graph(
+            node_label="*", max_nodes=self._max_nodes
+        )
+        by_source: dict[str, list] = defaultdict(list)
+        for edge in kg.edges:
+            by_source[edge.source].append(edge)
+
+        chains: list[tuple] = []
+        for edge1 in kg.edges:
+            for edge2 in by_source.get(edge1.target, []):
+                if edge2.target == edge1.source:
+                    continue  # skip trivial A -> B -> A
+                chains.append((edge1, edge2))
+
+        if not chains:
+            return []
+
+        # Round-robin by starting entity so chains aren't all rooted at the
+        # same handful of heavily-connected nodes.
+        grouped: dict[str, list] = defaultdict(list)
+        for chain in chains:
+            grouped[chain[0].source].append(chain)
+        for group in grouped.values():
+            self._rng.shuffle(group)
+
+        keys = list(grouped.keys())
+        self._rng.shuffle(keys)
+        sampled: list[tuple] = []
+        active = list(keys)
+        while active and len(sampled) < self._max_chains:
+            for key in list(active):
+                group = grouped[key]
+                if not group:
+                    active.remove(key)
+                    continue
+                sampled.append(group.pop())
+                if len(sampled) >= self._max_chains:
+                    break
+
+        candidates: list[CandidateQuestion] = []
+        for edge1, edge2 in sampled:
+            node_a = await self._rag.chunk_entity_relation_graph.get_node(edge1.source) or {}
+            node_b = await self._rag.chunk_entity_relation_graph.get_node(edge1.target) or {}
+            node_c = await self._rag.chunk_entity_relation_graph.get_node(edge2.target) or {}
+            prompt = _MULTIHOP_PROMPT.format(
+                a=edge1.source,
+                a_desc=node_a.get("description", ""),
+                b=edge1.target,
+                b_desc=node_b.get("description", ""),
+                rel1=getattr(edge1, "description", ""),
+                c=edge2.target,
+                c_desc=node_c.get("description", ""),
+                rel2=getattr(edge2, "description", ""),
+            )
+            raw = await _complete(prompt)
+            for item in _parse_json_items(raw, single_object_ok=True):
+                candidates.append(
+                    CandidateQuestion(
+                        question=item["question"],
+                        reference_answer=item["reference_answer"],
+                        category="multi_hop",
+                        source=f"{edge1.source} -> {edge1.target} -> {edge2.target}",
+                        target_mode="hybrid",
+                    )
+                )
+        return candidates
+
+
+# ---------------------------------------------------------------------------
+# global: hub entity based ("global-lite" -- no community-detection needed)
+# ---------------------------------------------------------------------------
+
+_HUB_PROMPT = """Entity: {hub} ({hub_desc})
+
+Its known relationships to other components:
+{relationships}
+
+Write ONE broad question a platform engineer might ask that requires
+understanding SEVERAL of these relationships together (not just one) --
+for example about the entity's overall role, its blast radius, or everything
+that connects to it. Use ONLY the information above for the reference answer.
+Tag it with category "data_flow".
+
+Return strict JSON: {{"question": "...", "reference_answer": "..."}}
+"""
+
+
+class HubQuestionGenerator:
+    """Generates broad, multi-relationship questions by synthesizing several
+    edges of one well-connected ('hub') entity at once. target_mode="global":
+    approximates community-level reasoning without requiring confirmed
+    community-detection/community_schema support in the installed LightRAG
+    version -- a simpler, always-available substitute.
+
+    Hubs are selected and sampled BEFORE any LLM call, so cost scales with
+    max_hubs, not with the full graph.
+    """
+
+    def __init__(
+        self,
+        rag: LightRAG,
+        max_nodes: int = 1000,
+        max_hubs: int = 30,
+        edges_per_hub: int = 4,
+        min_degree: int = 3,
+        seed: int = 2,
+    ) -> None:
+        self._rag = rag
+        self._max_nodes = max_nodes
+        self._max_hubs = max_hubs
+        self._edges_per_hub = edges_per_hub
+        self._min_degree = min_degree
+        self._rng = random.Random(seed)
+
+    async def generate(self) -> list[CandidateQuestion]:
+        kg = await self._rag.chunk_entity_relation_graph.get_knowledge_graph(
+            node_label="*", max_nodes=self._max_nodes
+        )
+        by_node: dict[str, list] = defaultdict(list)
+        for edge in kg.edges:
+            by_node[edge.source].append(edge)
+
+        hubs = [node for node, edges in by_node.items() if len(edges) >= self._min_degree]
+        if not hubs:
+            return []
+        self._rng.shuffle(hubs)
+        hubs = hubs[: self._max_hubs]
+
+        candidates: list[CandidateQuestion] = []
+        for hub in hubs:
+            edges = by_node[hub][: self._edges_per_hub]
+            hub_node = await self._rag.chunk_entity_relation_graph.get_node(hub) or {}
+            rel_lines = []
+            for e in edges:
+                tgt_node = await self._rag.chunk_entity_relation_graph.get_node(e.target) or {}
+                rel_lines.append(
+                    f"- {hub} --[{getattr(e, 'description', '')}]--> "
+                    f"{e.target} ({tgt_node.get('description', '')})"
+                )
+            prompt = _HUB_PROMPT.format(
+                hub=hub,
+                hub_desc=hub_node.get("description", ""),
+                relationships="\n".join(rel_lines),
+            )
+            raw = await _complete(prompt)
+            for item in _parse_json_items(raw, single_object_ok=True):
+                candidates.append(
+                    CandidateQuestion(
+                        question=item["question"],
+                        reference_answer=item["reference_answer"],
+                        category="data_flow",
+                        source=f"hub:{hub}",
+                        target_mode="global",
+                    )
+                )
+        return candidates
 
 
 @dataclass
@@ -168,68 +686,4 @@ class CandidateSet:
         path.write_text(
             json.dumps([c.__dict__ for c in self.candidates], indent=2),
             encoding="utf-8",
-        )
-
-
-
-
-
-
-"""Verification: cross-checks candidate answers against authoritative
-sources (live Catalog API, original TechDocs) — never against LightRAG's
-own output, so evaluation stays independent of the system under test.
-
-NOT YET WIRED UP: CatalogVerifier depends on the get_entity/query_relationships
-Catalog API tools described in the RFC (section 3.2, item 3), which don't
-exist yet. This file defines the shape so IngestionPipeline-style wiring is
-a drop-in once those tools are built — it is not runnable as-is.
-"""
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Protocol
-
-from platform_tooling_rag.evaluation.generators import CandidateQuestion
-
-
-@dataclass(frozen=True)
-class VerificationResult:
-    candidate: CandidateQuestion
-    verified: bool
-    verification_source: str  # e.g. "catalog_api" or "techdocs"
-    note: str = ""
-
-
-class Verifier(Protocol):
-    async def verify(self, candidate: CandidateQuestion) -> VerificationResult:
-        ...
-
-
-class CatalogVerifier:
-    """Cross-checks ownership/dependency/consumer candidates against the
-    live Backstage Catalog API. Requires a catalog client with get_entity
-    and query_relationships methods — placeholder until those tools exist."""
-
-    def __init__(self, catalog_client) -> None:  # type: ignore[no-untyped-def]
-        self._catalog_client = catalog_client
-
-    async def verify(self, candidate: CandidateQuestion) -> VerificationResult:
-        raise NotImplementedError(
-            "CatalogVerifier needs get_entity/query_relationships tools, "
-            "per RFC section 3.2 item 3 — not yet built."
-        )
-
-
-class TechDocsVerifier:
-    """Cross-checks documentation-category candidates against the original
-    TechDocs text, flagging for human confirmation rather than auto-passing."""
-
-    async def verify(self, candidate: CandidateQuestion) -> VerificationResult:
-        # A real implementation would re-fetch the source file and do a
-        # containment/similarity check; for now this always defers to a human.
-        return VerificationResult(
-            candidate=candidate,
-            verified=False,
-            verification_source="techdocs",
-            note="Needs manual confirmation against source TechDocs page.",
         )
